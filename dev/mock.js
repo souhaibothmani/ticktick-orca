@@ -9,7 +9,7 @@ for (const [k, v] of Object.entries({
   '--orca-font-sans': 'Inter, -apple-system, system-ui, sans-serif'
 })) root.style.setProperty(k, v)
 const day = (o) => { const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate()+o); return d.toISOString().slice(0,19)+'+0000' }
-const t = (id, projectId, title, x = {}) => ({ id, projectId, title, content: '', dueDate: null, isAllDay: true, priority: 0, status: 0, sortOrder: 0, repeatFlag: null, completedTime: null, ...x })
+const t = (id, projectId, title, x = {}) => ({ id, projectId, title, content: '', dueDate: null, isAllDay: true, priority: 0, status: 0, sortOrder: 0, repeatFlag: null, completedTime: null, modifiedTime: null, createdTime: null, ...x })
 const data = {
   projects: [
     { id: 'p1', name: '🌿VIVO SYSTEMS', color: null }, { id: 'p2', name: '🇧🇪Board Of Innovation', color: null },

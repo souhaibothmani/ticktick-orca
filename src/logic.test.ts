@@ -16,6 +16,8 @@ function task(extra: Partial<TickTask> = {}): TickTask {
     sortOrder: 0,
     repeatFlag: null,
     completedTime: null,
+    modifiedTime: null,
+    createdTime: null,
     ...extra
   }
 }
@@ -54,6 +56,17 @@ test('tasks of a list: dated first by date, then priority, then TickTick order',
     task({ id: 'x', projectId: 'p2' })
   ]
   assert.deepEqual(L.tasksOf('p1', all).map((t: TickTask) => t.id), ['c', 'b', 'd', 'a'])
+})
+
+test('tasks of a list: the most recently created, edited or reopened first', () => {
+  const all = [
+    task({ id: 'old', createdTime: '2026-11-01T10:00:00.000+0000', modifiedTime: '2026-11-02T10:00:00.000+0000' }),
+    task({ id: 'edited', createdTime: '2026-10-01T10:00:00.000+0000', modifiedTime: '2026-11-30T10:00:00.000+0000' }),
+    task({ id: 'new', createdTime: '2026-11-29T10:00:00.000+0000' }),
+    task({ id: 'unknown', dueDate: midnight(-1), priority: 5 })
+  ]
+  assert.deepEqual(L.tasksOf('p1', all).map((t: TickTask) => t.id), ['edited', 'new', 'old', 'unknown'])
+  assert.equal(L.recentAt(task()), 0)
 })
 
 test('patchOf sends only touched fields, and holds back a bad one alone', () => {

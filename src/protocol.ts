@@ -9,7 +9,8 @@ declare module 'orca' {
     'auth.connect': { input: { token: string }; output: AuthStatus }
     /** Forgets the stored token. */
     'auth.disconnect': { output: AuthStatus }
-    /** Every project and every open task. `fresh` skips the short cache. */
+    /** Every project and every open task. Answers the kept copy at once; a copy older than 30 s
+     *  also starts a reload in the background, announced with `data.reloaded`. `fresh` waits for it. */
     'data.load': { input: { fresh?: boolean }; output: TickData }
     /** Creates a task. No projectId = Inbox. */
     'task.create': { input: TaskDraft; output: { task: TickTask } }
@@ -56,6 +57,9 @@ export type TickTask = {
   repeatFlag: string | null
   /** When it was completed; null while open. */
   completedTime: string | null
+  /** Last change (edit, tick, reopen), TickTick's format. Null in copies kept before 1.4.0. */
+  modifiedTime: string | null
+  createdTime: string | null
 }
 
 export type TickData = { projects: TickProject[]; tasks: TickTask[]; loadedAt: number }

@@ -268,3 +268,106 @@ test('completed tasks of one list: one call, newest first, last 30 days', async 
   assert.equal(Math.round(days), 31)
   await worker.deactivate()
 })
+
+test('the kept copy answers at once after a restart; an old one reloads behind it', async () => {
+  const api = fakeTickTick()
+  restore = api.restore
+  const host = mockHost({ storage: { 'ticktick.token': 'good' } })
+  const first = await mountWorker(main, { host })
+  await first.request('data.load', {})
+  await first.request('task.create', { title: 'Kept', projectId: 'p1' })
+  await first.deactivate()
+  await new Promise((r) => setTimeout(r, 0))
+  const kept = host.data().storage['ticktick.data'] as { tasks: { title: string; modifiedTime: string | null }[]; loadedAt: number }
+  assert.deepEqual(kept.tasks.map((t) => t.title).sort(), ['Kept', 'Write plugin'])
+  assert.ok(kept.tasks.find((t) => t.title === 'Kept')?.modifiedTime, 'a change made here carries a time')
+
+  // A new start, copy still young: no call to TickTick at all.
+  const second = await mountWorker(main, { host })
+  const before = api.calls.length
+  const young = await second.request('data.load', {})
+  assert.deepEqual(young.tasks.map((t) => t.title).sort(), ['Kept', 'Write plugin'])
+  assert.equal(api.calls.length, before)
+  await second.deactivate()
+
+  // A start with an old copy: it answers at once, then the reload lands and is announced.
+  const third = await mountWorker(main, { host: mockHost({ storage: { 'ticktick.token': 'good', 'ticktick.data': { ...kept, loadedAt: 1 } } }) })
+  const old = await third.request('data.load', {})
+  assert.equal(old.loadedAt, 1)
+  for (let i = 0; i < 50 && !third.posts.some((p) => p.event === 'data.reloaded'); i++) await new Promise((r) => setTimeout(r, 5))
+  assert.ok(third.posts.some((p) => p.event === 'data.reloaded'), 'reload announced')
+  assert.notEqual((await third.request('data.load', {})).loadedAt, 1)
+  await third.deactivate()
+})
+
+test('a change made while a reload is on its way is not lost', async () => {
+  const api = fakeTickTick()
+  restore = api.restore
+  const worker = await mountWorker(main, { host: mockHost({ storage: { 'ticktick.token': 'good' } }) })
+  await worker.request('data.load', {})
+  // The reload reads TickTick first; the create lands while it is on its way.
+  const slow = globalThis.fetch
+  let release: () => void = () => undefined
+  const gate = new Promise<void>((r) => (release = r))
+  const snapshot = JSON.parse(JSON.stringify(api.tasks.filter((t) => t.projectId === 'p1')))
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (String(input).endsWith('/project/p1/data')) {
+      await gate
+      return new Response(JSON.stringify({ tasks: snapshot }), { status: 200 })
+    }
+    return slow(input, init)
+  }) as typeof fetch
+  const reload = worker.request('data.load', { fresh: true })
+  await new Promise((r) => setTimeout(r, 5))
+  await worker.request('task.create', { title: 'During', projectId: 'p1' })
+  await worker.request('task.delete', { id: 't1', projectId: 'p1' })
+  release()
+  const data = await reload
+  globalThis.fetch = slow
+  assert.deepEqual(data.tasks.map((t) => t.title), ['During'])
+  await worker.deactivate()
+})
+
+test('disconnect forgets the kept lists', async () => {
+  const api = fakeTickTick()
+  restore = api.restore
+  const host = mockHost({ storage: { 'ticktick.token': 'good' } })
+  const worker = await mountWorker(main, { host })
+  await worker.request('data.load', {})
+  await new Promise((r) => setTimeout(r, 0))
+  assert.ok(host.data().storage['ticktick.data'])
+  await worker.request('auth.disconnect')
+  assert.equal(host.data().storage['ticktick.data'], undefined)
+  await worker.deactivate()
+})
+
+test('a failed background reload is not retried on every ask, and many panels share one', async () => {
+  const api = fakeTickTick()
+  restore = api.restore
+  const old = { projects: [{ id: 'p1', name: 'Finikos', color: null }], tasks: [], loadedAt: 1 }
+  const worker = await mountWorker(main, { host: mockHost({ storage: { 'ticktick.token': 'good', 'ticktick.data': old } }) })
+  const real = globalThis.fetch
+  globalThis.fetch = (async () => new Response('', { status: 429 })) as typeof fetch
+  await worker.request('data.load', {})
+  for (let i = 0; i < 50 && !worker.logs.some((l) => l.includes('background reload failed')); i++) await new Promise((r) => setTimeout(r, 5))
+  assert.ok(worker.logs.some((l) => l.includes('background reload failed')))
+  globalThis.fetch = real
+  const before = api.calls.length
+  await Promise.all([worker.request('data.load', {}), worker.request('data.load', {}), worker.request('data.load', {})])
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(api.calls.length, before, 'no new reload inside the backoff')
+  await worker.deactivate()
+})
+
+test('a refused token in a background reload shows Connect', async () => {
+  const api = fakeTickTick()
+  restore = api.restore
+  const old = { projects: [], tasks: [], loadedAt: 1 }
+  const worker = await mountWorker(main, { host: mockHost({ storage: { 'ticktick.token': 'revoked', 'ticktick.data': old } }) })
+  await worker.request('data.load', {})
+  for (let i = 0; i < 50 && !worker.posts.some((p) => p.event === 'auth.changed'); i++) await new Promise((r) => setTimeout(r, 5))
+  assert.deepEqual(worker.posts.find((p) => p.event === 'auth.changed')?.payload, { connected: false, storedIn: null })
+  // The next open says so at once, not after the backoff.
+  await assert.rejects(worker.request('data.load', {}), (e: unknown) => (e as { code?: string }).code === 'not_permitted')
+  await worker.deactivate()
+})

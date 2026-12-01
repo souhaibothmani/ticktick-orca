@@ -73,7 +73,18 @@ export function dueLabel(key, now = new Date()) {
 }
 
 /**
- * Open tasks of a list, as TickTick shows them: dated first by date, then the rest; ties by
+ * When a task last moved: created, edited, or reopened (TickTick's `modifiedTime`, else
+ * `createdTime`), in ms; 0 when neither is known.
+ * @param {TickTask} task
+ */
+export function recentAt(task) {
+  const times = [task.modifiedTime, task.createdTime].map((iso) => parseDue(iso)?.getTime() ?? 0)
+  return Math.max(...times)
+}
+
+/**
+ * Open tasks of a list, the most recent first: what was just created, edited or reopened sits on
+ * top. Ties (old kept copies have no times) as TickTick shows them: dated first by date, then
  * priority, then TickTick's own order.
  * @param {string} list
  * @param {TickTask[]} all
@@ -82,6 +93,9 @@ export function tasksOf(list, all) {
   return all
     .filter((t) => t.projectId === list)
     .sort((a, b) => {
+      const ra = recentAt(a)
+      const rb = recentAt(b)
+      if (ra !== rb) return rb - ra
       const da = dueKey(a)
       const db = dueKey(b)
       if (da && db && da !== db) return da.localeCompare(db)

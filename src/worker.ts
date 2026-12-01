@@ -13,8 +13,14 @@ import type {
 
 const API = 'https://api.ticktick.com/open/v1'
 const TOKEN_KEY = 'ticktick.token'
-/** Repeated panel opens inside this window reuse the last load instead of calling TickTick. */
+/** The last lists, kept in the plugin's storage so a start shows them at once. */
+const DATA_KEY = 'ticktick.data'
+/** A copy younger than this answers alone; an older one answers too, and a reload starts behind it. */
 const CACHE_MS = 30_000
+/** Background reloads start at most this often, whatever the number of panels. */
+const BACKGROUND_MS = 55_000
+/** After a failed background reload, wait 1, 2, then 5 min before the next one. */
+const BACKOFF_MS = [60_000, 120_000, 300_000]
 
 type Fail = Error & { code?: string; status?: number }
 
@@ -78,11 +84,13 @@ async function call<T>(token: string, method: string, path: string, body?: unkno
   return (text ? JSON.parse(text) : null) as T
 }
 
-type RawTask = Partial<Omit<TickTask, 'repeatFlag' | 'completedTime'>> & {
+type RawTask = Partial<Omit<TickTask, 'repeatFlag' | 'completedTime' | 'modifiedTime' | 'createdTime'>> & {
   id: string
   projectId: string
   repeatFlag?: string | null
   completedTime?: string | null
+  modifiedTime?: string | null
+  createdTime?: string | null
 }
 
 function toTask(raw: RawTask): TickTask {
@@ -97,8 +105,27 @@ function toTask(raw: RawTask): TickTask {
     status: raw.status ?? 0,
     sortOrder: raw.sortOrder ?? 0,
     repeatFlag: raw.repeatFlag || null,
-    completedTime: raw.completedTime || null
+    completedTime: raw.completedTime || null,
+    modifiedTime: raw.modifiedTime || null,
+    createdTime: raw.createdTime || null
   }
+}
+
+/** Now, in TickTick's format: 2026-11-26T18:19:10.562+0000. */
+const tickNow = () => new Date().toISOString().replace('Z', '+0000')
+
+/**
+ * A change made here goes to the top of its list at once, even if TickTick's answer carries an
+ * older `modifiedTime` (or none): the next reload brings TickTick's own time.
+ */
+function touched(task: TickTask): TickTask {
+  const now = tickNow()
+  return (task.modifiedTime ?? '') >= now ? task : { ...task, modifiedTime: now }
+}
+
+function isData(value: unknown): value is TickData {
+  const d = value as TickData | null
+  return !!d && typeof d === 'object' && Array.isArray(d.projects) && Array.isArray(d.tasks) && typeof d.loadedAt === 'number'
 }
 
 type ProjectData = { tasks?: RawTask[] } | null
@@ -121,8 +148,57 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cache: TickData | null = null
   /** Two panels opening together share one reload instead of paying for two. */
   let loading: Promise<TickData> | null = null
+  /**
+   * Changes made while a reload is on its way, by task id (null = gone). The reload read TickTick
+   * before them, so they are put back on top of its answer instead of being lost.
+   */
+  let during: Map<string, TickTask | null> | null = null
+  /** Grows on connect and disconnect: a reload that started before must not keep its answer. */
+  let epoch = 0
+  /** The account `loading` reads for; a reload of an older one is not shared. */
+  let loadingEpoch = 0
+  /** When the next background reload may start, and how many failed in a row. */
+  let nextBackground = 0
+  let failures = 0
+  /** A background reload found the token refused: loads say so at once, not after the backoff. */
+  let refused = false
 
+  /** The copy kept by the last start, read once. */
+  let hydrated: Promise<void> | null = null
+  function hydrate(): Promise<void> {
+    hydrated ??= orca.storage
+      .get(DATA_KEY)
+      .then((value) => {
+        if (!cache && isData(value)) cache = value
+      })
+      .catch((e) => orca.log(`kept lists not read: ${(e as Error).message}`))
+    return hydrated
+  }
+
+  /** Writes the copy, one write at a time and always the newest. */
+  let writing: Promise<unknown> = Promise.resolve()
+  function persist(): Promise<unknown> {
+    writing = writing
+      .then(() => (cache ? orca.storage.set(DATA_KEY, cache as unknown as never) : orca.storage.delete(DATA_KEY)))
+      .catch((e) => orca.log(`lists not kept: ${(e as Error).message}`))
+    return writing
+  }
+
+  /** Forgets the lists, in memory and in storage (connect and disconnect). */
+  async function forget(): Promise<void> {
+    await hydrate()
+    epoch += 1
+    cache = null
+    during = null
+    failures = 0
+    nextBackground = 0
+    refused = false
+    await persist()
+  }
+
+  /** Every call goes through here, so a change never lands before the kept copy is read. */
   async function token(): Promise<string> {
+    await hydrate()
     const value = await readToken(orca)
     if (!value) throw fail('not_permitted', 'Not connected to TickTick.')
     return value
@@ -133,17 +209,57 @@ export default function activate(orca: OrcaWorkerApi): void {
    * cached copy: a post is capped at 256 KiB and task descriptions can be long.
    */
   function refresh(): Promise<TickData> {
-    if (loading) return loading
-    loading = (async () => {
+    if (loading && loadingEpoch === epoch) return loading
+    const started = epoch
+    const changes = new Map<string, TickTask | null>()
+    during = changes
+    // Read in `finally` only, after the first await: by then it holds this very reload.
+    let mine: Promise<TickData> | undefined
+    mine = (async () => {
       try {
-        cache = await loadAll(await token())
+        const loaded = await loadAll(await token())
+        if (epoch !== started) throw fail('conflict', 'The TickTick account changed while loading.')
+        let tasks = loaded.tasks
+        for (const [id, task] of changes) {
+          tasks = tasks.filter((t) => t.id !== id)
+          if (task) tasks.push(task)
+        }
+        cache = { ...loaded, tasks }
+        failures = 0
+        nextBackground = Date.now() + BACKGROUND_MS
+        refused = false
+        void persist()
         orca.panels.post('data.reloaded', { loadedAt: cache.loadedAt })
         return cache
       } finally {
-        loading = null
+        if (during === changes) during = null
+        if (loading === mine) loading = null
       }
     })()
+    loading = mine
+    loadingEpoch = started
     return loading
+  }
+
+  /** A reload behind the kept copy: one at a time for every panel, slower after failures. */
+  function background(): void {
+    if (loading || Date.now() < nextBackground) return
+    nextBackground = Date.now() + BACKGROUND_MS
+    const started = epoch
+    refresh().catch(
+      (e: Fail) => {
+        // A reload of the account before a reconnect says nothing about the current one.
+        if (epoch !== started) return
+        nextBackground = Date.now() + BACKOFF_MS[Math.min(failures, BACKOFF_MS.length - 1)]
+        failures += 1
+        orca.log(`background reload failed: ${e.message}`)
+        // A refused token shows Connect, as a load the panel waits for would.
+        if (e.code === 'not_permitted') {
+          refused = true
+          orca.panels.post('auth.changed', { connected: false, storedIn: null })
+        }
+      }
+    )
   }
 
   /**
@@ -153,12 +269,20 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   function upsert(task: TickTask): void {
     if (task.status !== 0) return drop(task.id)
-    if (cache) cache = { ...cache, tasks: [...cache.tasks.filter((t) => t.id !== task.id), task] }
+    during?.set(task.id, task)
+    if (cache) {
+      cache = { ...cache, tasks: [...cache.tasks.filter((t) => t.id !== task.id), task] }
+      void persist()
+    }
     orca.panels.post('task.upserted', { task })
   }
 
   function drop(id: string): void {
-    if (cache) cache = { ...cache, tasks: cache.tasks.filter((t) => t.id !== id) }
+    during?.set(id, null)
+    if (cache) {
+      cache = { ...cache, tasks: cache.tasks.filter((t) => t.id !== id) }
+      void persist()
+    }
     orca.panels.post('task.removed', { id })
   }
 
@@ -190,7 +314,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     } else {
       await orca.storage.set(TOKEN_KEY, clean)
     }
-    cache = null
+    await forget()
     const result = await status(orca)
     orca.panels.post('auth.changed', result)
     orca.log(`connected, token kept in ${result.storedIn}`)
@@ -200,15 +324,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('auth.disconnect', async () => {
     if (await useKeychain(orca)) await orca.secrets.delete(TOKEN_KEY)
     await orca.storage.delete(TOKEN_KEY)
-    cache = null
+    await forget()
     const result = await status(orca)
     orca.panels.post('auth.changed', result)
     return result
   })
 
+  /**
+   * The kept copy answers at once (from memory, else from the last start's storage). When it is
+   * older than CACHE_MS a reload runs behind it and `data.reloaded` tells the panels it is there.
+   */
   orca.panels.handle('data.load', async ({ fresh }) => {
-    if (!fresh && cache && Date.now() - cache.loadedAt < CACHE_MS) return cache
-    return refresh()
+    if (fresh) return refresh()
+    await token()
+    if (refused) throw fail('not_permitted', 'TickTick refused the token (401). Connect again.')
+    if (!cache) return refresh()
+    if (Date.now() - cache.loadedAt >= CACHE_MS) background()
+    return cache
   })
 
   orca.panels.handle('task.create', async (draft: TaskDraft) => {
@@ -222,7 +354,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       body.isAllDay = draft.isAllDay ?? true
       if (draft.timeZone) body.timeZone = draft.timeZone
     }
-    const task = toTask(await call<RawTask>(await token(), 'POST', '/task', body))
+    const task = touched(toTask(await call<RawTask>(await token(), 'POST', '/task', body)))
     upsert(task)
     return { task }
   })
@@ -241,7 +373,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (body.title === '') throw fail('invalid_params', 'A task needs a title.')
     const task = await onTask(patch.id, async () =>
-      toTask(await call<RawTask>(await token(), 'POST', `/task/${patch.id}`, body))
+      touched(toTask(await call<RawTask>(await token(), 'POST', `/task/${patch.id}`, body)))
     )
     upsert(task)
     return { task }
@@ -270,7 +402,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('task.reopen', async ({ id, projectId }: TaskRef) => {
     const task = await onTask(id, async () =>
-      toTask(await call<RawTask>(await token(), 'POST', `/task/${id}`, { id, projectId, status: 0 }))
+      touched(toTask(await call<RawTask>(await token(), 'POST', `/task/${id}`, { id, projectId, status: 0 })))
     )
     if (task.status !== 0) throw fail('action_failed', 'TickTick did not reopen the task.')
     upsert(task)

@@ -119,6 +119,7 @@ function listName(list) {
 // ---------- worker calls ----------
 
 let lastCode
+let reloadWanted = false
 async function run(work, quiet = false) {
   S.pending += 1
   if (!quiet) S.error = null
@@ -130,14 +131,19 @@ async function run(work, quiet = false) {
   } catch (e) {
     lastCode = e && e.code
     if (lastCode === 'not_permitted') S.auth = { connected: false, storedIn: null }
-    // The task changed in TickTick meanwhile: reload once. Only task calls answer `conflict`,
-    // so this reload cannot trigger itself again.
+    // The task changed in TickTick meanwhile: reload once. Task calls answer `conflict`, and a
+    // load that read the account before a reconnect; the next reload reads the current one.
     if (lastCode === 'conflict') stale = true
     if (!quiet || !S.error) S.error = (e && e.message) || String(e)
     return undefined
   } finally {
     S.pending -= 1
     render()
+    // A reload that landed while a change was on its way is taken now, after the change.
+    if (S.pending === 0 && reloadWanted && !stale) {
+      reloadWanted = false
+      setTimeout(() => void load(false, true), 0)
+    }
     // Next tick: the caller must read `lastCode` before the reload resets it.
     if (stale) setTimeout(() => void load(true, true), 0)
   }
@@ -829,8 +835,24 @@ orca.plugin.on('task.upserted', ({ task }) => applyTask(task))
 orca.plugin.on('task.removed', ({ id }) => applyRemoved(id))
 // Another panel reloaded: take the worker's cached copy (no call to TickTick).
 orca.plugin.on('data.reloaded', ({ loadedAt }) => {
-  if (S.auth?.connected && S.data?.loadedAt !== loadedAt) void load(false, true)
+  if (!S.auth?.connected || S.data?.loadedAt === loadedAt) return
+  // A tick on its way is already out of the rows: wait for it, or the row comes back a moment.
+  if (busy()) reloadWanted = true
+  else void load(false, true)
 })
+
+/**
+ * While the panel is shown, ask every minute: the worker answers with its kept copy and, when
+ * that copy is older than 30 s, reloads behind it; `data.reloaded` above brings the news. The
+ * answer itself is not used: it is the copy the panel already has.
+ */
+const POLL_MS = 60_000
+function poll() {
+  if (document.visibilityState !== 'visible' || !S.auth?.connected || busy()) return
+  request('data.load', {}).catch(() => undefined)
+}
+setInterval(poll, POLL_MS)
+document.addEventListener('visibilitychange', poll)
 
 render()
 void run(() => request('auth.status')).then((answer) => {
