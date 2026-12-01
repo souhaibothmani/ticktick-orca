@@ -104,6 +104,25 @@ export function tasksOf(list, all) {
     })
 }
 
+/**
+ * One leading emoji: a flag (two regional letters), or a pictograph drawn as an emoji (so not a
+ * plain ©, ® or ™) with its skin tone, variant, region tags (🏴 England) and ZWJ joins.
+ */
+const LEAD_EMOJI =
+  /^(?:\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|\p{Extended_Pictographic}\uFE0F)(?:\uFE0F|\p{Emoji_Modifier}|[\u{E0020}-\u{E007F}])*(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})*)*)/u
+
+/**
+ * A list name split into its leading emoji and the rest, so the panel can put space between
+ * them: "🧡Finikos" -> { emoji: "🧡", text: "Finikos" }. No emoji: emoji is ''.
+ * @param {string} name
+ */
+export function splitName(name) {
+  const m = LEAD_EMOJI.exec(name)
+  if (!m) return { emoji: '', text: name }
+  const text = name.slice(m[0].length).trimStart()
+  return text ? { emoji: m[0], text } : { emoji: '', text: name }
+}
+
 /** @param {TickTask} task @returns {Fields} */
 export function fieldsOf(task) {
   return { title: task.title, content: task.content, due: dueKey(task), priority: String(task.priority) }

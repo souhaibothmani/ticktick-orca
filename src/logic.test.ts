@@ -69,6 +69,21 @@ test('tasks of a list: the most recently created, edited or reopened first', () 
   assert.equal(L.recentAt(task()), 0)
 })
 
+test('list names: the leading emoji comes apart from the text', () => {
+  assert.deepEqual(L.splitName('🧡Finikos'), { emoji: '🧡', text: 'Finikos' })
+  assert.deepEqual(L.splitName('🇧🇬VVS Growth'), { emoji: '🇧🇬', text: 'VVS Growth' })
+  assert.deepEqual(L.splitName('🌿 VIVO SYSTEMS'), { emoji: '🌿', text: 'VIVO SYSTEMS' })
+  assert.deepEqual(L.splitName('❤️‍🔥Hot'), { emoji: '❤️‍🔥', text: 'Hot' })
+  assert.deepEqual(L.splitName('General'), { emoji: '', text: 'General' })
+  assert.deepEqual(L.splitName('2026 plans'), { emoji: '', text: '2026 plans' })
+  assert.deepEqual(L.splitName('🧡'), { emoji: '', text: '🧡' })
+  assert.deepEqual(L.splitName('🇧🇬'), { emoji: '', text: '🇧🇬' })
+  assert.deepEqual(L.splitName('🧡 '), { emoji: '', text: '🧡 ' })
+  assert.deepEqual(L.splitName('© Legal'), { emoji: '', text: '© Legal' })
+  assert.deepEqual(L.splitName('👍🏽Done'), { emoji: '👍🏽', text: 'Done' })
+  assert.deepEqual(L.splitName('🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}London'), { emoji: '🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}', text: 'London' })
+})
+
 test('patchOf sends only touched fields, and holds back a bad one alone', () => {
   const t = task({ priority: 3 })
   const base = L.fieldsOf(t)

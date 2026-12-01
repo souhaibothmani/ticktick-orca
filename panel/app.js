@@ -10,6 +10,7 @@ import {
   parseDue,
   patchOf,
   shortDate,
+  splitName,
   tasksOf
 } from './logic.js'
 
@@ -112,8 +113,14 @@ function go(nav) {
 
 const busy = () => S.pending > 0
 
+/** A list name as nodes: its leading emoji in its own span, with space before the text. */
+function nameNodes(name) {
+  const { emoji, text } = splitName(name)
+  return emoji ? [h('span', { class: 'emoji', 'aria-hidden': 'true' }, emoji), text] : [text]
+}
+
 function listName(list) {
-  return S.data?.projects.find((p) => p.id === list)?.name ?? 'Tasks'
+  return nameNodes(S.data?.projects.find((p) => p.id === list)?.name ?? 'Tasks')
 }
 
 // ---------- worker calls ----------
@@ -439,7 +446,7 @@ function listsScreen() {
         h(
           'button',
           { class: 'row', key: `list-${p.id}`, onclick: () => openList(p.id) },
-          h('span', { class: 'name' }, p.name),
+          h('span', { class: 'name' }, nameNodes(p.name)),
           overdue ? h('span', { class: 'num overdue', title: `${overdue} overdue` }, String(overdue)) : null,
           h('span', { class: 'num' }, String(open.length)),
           h('span', { class: 'go', 'aria-hidden': 'true' }, icon('chevron'))
@@ -552,7 +559,7 @@ function tasksScreen(list) {
   })
   return page([
     h('div', { class: 'bar' }, backButton('Lists', () => go({ screen: 'lists' })), h('div', { class: 'spacer' }), refreshButton()),
-    h('h1', {}, listName(list), h('span', { class: 'count' }, String(tasks.length))),
+    h('h1', {}, h('span', {}, listName(list)), h('span', { class: 'count' }, String(tasks.length))),
     h('label', { class: 'add' }, icon('plus'), add),
     errorBanner(),
     !d

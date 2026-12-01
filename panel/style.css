@@ -758,3 +758,8 @@ h1.flat {
 .spacer {
   flex: 1;
 }
+
+/* The emoji at the start of a list name, apart from the text. */
+.emoji {
+  margin-right: 8px;
+}
