@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "ticktick-orca",
   "name": "TickTick",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "TickTick in the Orca sidebar: see your lists, tick, add, edit and delete tasks.",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.274"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -15,7 +15,11 @@
       {
         "id": "ticktick-orca",
         "title": "TickTick",
-        "icon": "check",
+        "icon": {
+          "path": "M 12 0 C 5.383 0 0 5.383 0 12 s 5.383 12 12 12 12 -5.383 12 -12 h -2.7 c 0 5.128 -4.172 9.3 -9.3 9.3 -5.128 0 -9.3 -4.172 -9.3 -9.3 0 -5.128 4.172 -9.3 9.3 -9.3 V 0 Z m 7.4 2.583 -7.505 9.371 L 8.388 9.08 l -2.002 2.436 4.741 3.888 a 1.573 1.573 0 0 0 2.231 -.233 l 8.504 -10.617 L 19.4 2.583 Z",
+          "viewBox": "0 0 24 24",
+          "mode": "fill"
+        },
         "entry": "panel/index.html"
       }
     ]
