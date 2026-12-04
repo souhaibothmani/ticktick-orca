@@ -41,7 +41,10 @@ const done = [
 ]
 const handlers = {}
 const answers = {
-  'auth.status': () => ({ connected: location.hash !== '#connect', storedIn: 'keychain' }),
+  'auth.status': () => ({ connected: location.hash !== '#connect' && location.hash !== '#connect-app', storedIn: 'keychain', app: location.hash === '#connect-app' ? { clientId: 'abcdefghijklmnop' } : null }),
+  'auth.start': (i) => { window.__started = i; return { flowId: 'f1', url: 'https://ticktick.com/oauth/authorize?x=1', listening: true } },
+  'auth.finish': (i) => { window.__finished = i; return { connected: true, storedIn: 'keychain', app: { clientId: 'abcdefghijklmnop' } } },
+  'auth.forgetApp': () => ({ connected: false, storedIn: null, app: null }),
   'data.load': () => data,
   'tasks.completed': () => ({ tasks: done }),
   'task.update': (p) => { const x = data.tasks.find((y) => y.id === p.id); Object.assign(x, p); window.__sent = (window.__sent||[]).concat([p]); return { task: x } },
@@ -54,5 +57,5 @@ window.orca = {
     request: async (name, input) => { await new Promise((r) => setTimeout(r, 30)); return answers[name](input) },
     on: (e, fn) => { (handlers[e] ||= []).push(fn); return { dispose() {} } }
   },
-  shell: { openExternal: async () => ({ opened: true }) }
+  shell: { openExternal: async (url) => { window.__opened = url; return { opened: true } } }
 }

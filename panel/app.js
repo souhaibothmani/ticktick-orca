@@ -99,7 +99,9 @@ const S = {
   menu: null,
   /** What is typed in "Add task", kept across redraws; `adding` while it is being created. */
   newTitle: '',
-  adding: false
+  adding: false,
+  /** The sign-in: what is typed (client ID and secret), and the flow on its way ({ flowId, url, paste }). */
+  signin: { clientId: '', clientSecret: '', flow: null, editApp: false, token: '', tokenOpen: false }
 }
 
 function go(nav) {
@@ -137,7 +139,8 @@ async function run(work, quiet = false) {
     return await work()
   } catch (e) {
     lastCode = e && e.code
-    if (lastCode === 'not_permitted') S.auth = { connected: false, storedIn: null }
+    // The saved app stays known: the Connect screen offers it.
+    if (lastCode === 'not_permitted') S.auth = { connected: false, storedIn: null, app: S.auth?.app ?? null }
     // The task changed in TickTick meanwhile: reload once. Task calls answer `conflict`, and a
     // load that read the account before a reconnect; the next reload reads the current one.
     if (lastCode === 'conflict') stale = true
@@ -186,9 +189,66 @@ function applyRemoved(id) {
 async function connect(token) {
   const answer = await run(() => request('auth.connect', { token }))
   if (!answer) return
+  S.signin.token = ''
   S.auth = answer
   go({ screen: 'lists' })
   await load(true)
+}
+
+/** The redirect address the TickTick app must have, exactly (src/oauth.ts REDIRECT). */
+const REDIRECT = 'http://localhost:47914/'
+
+/** Opens TickTick's consent page; the worker waits for the browser to come back. */
+async function signIn() {
+  // Enter in a field while a start is on its way does nothing (the button is off too).
+  if (busy()) return
+  const si = S.signin
+  const answer = await run(() => request('auth.start', { clientId: si.clientId, clientSecret: si.clientSecret }))
+  if (!answer) return
+  si.clientSecret = ''
+  si.editApp = false
+  si.flow = { flowId: answer.flowId, url: answer.url, paste: '', listening: answer.listening }
+  render()
+  const opened = await orca.shell?.openExternal(answer.url).catch(() => null)
+  if (opened && opened.opened === false) S.error = 'The browser did not open. Use "Open the browser again".'
+  render()
+}
+
+async function finishSignIn() {
+  const f = S.signin.flow
+  if (!f || !f.paste.trim()) return
+  const answer = await run(() => request('auth.finish', { flowId: f.flowId, redirect: f.paste }))
+  if (answer) signedIn(answer)
+}
+
+async function signedIn(answer) {
+  if (answer) S.auth = answer
+  S.signin.flow = null
+  go({ screen: 'lists' })
+  await load(true)
+}
+
+/** The browser's consent page again; a refusal shows the same note as at the start. */
+async function reopenBrowser(url) {
+  const opened = await orca.shell?.openExternal(url).catch(() => null)
+  if (opened && opened.opened === false) {
+    S.error = 'The browser did not open. Try again.'
+    render()
+  }
+}
+
+function cancelSignIn() {
+  S.signin.flow = null
+  void request('auth.cancel').catch(() => undefined)
+  render()
+}
+
+async function forgetApp() {
+  const answer = await run(() => request('auth.forgetApp'))
+  if (!answer) return
+  S.auth = answer
+  S.signin.editApp = true
+  render()
 }
 
 async function disconnect() {
@@ -401,30 +461,104 @@ function checkbox(task, onclick, { on = false, disabled = false, title } = {}) {
 // ---------- screens ----------
 
 function connectScreen() {
-  const input = h('input', {
+  const si = S.signin
+  const app = S.auth?.app
+  const field = (key, placeholder, secret) =>
+    h('input', {
+      class: 'field',
+      key: `si-${key}`,
+      keep: true,
+      type: secret ? 'password' : 'text',
+      placeholder,
+      value: si[key],
+      oninput: (e) => (si[key] = e.target.value),
+      onkeydown: (e) => e.key === 'Enter' && !busy() && signIn()
+    })
+  const tokenInput = h('input', {
     class: 'field',
     type: 'password',
-    placeholder: 'Paste your TickTick access token',
+    placeholder: 'Paste a TickTick access token',
     key: 'token',
-    onkeydown: (e) => e.key === 'Enter' && connect(input.value)
+    keep: true,
+    value: si.token,
+    oninput: (e) => (si.token = e.target.value),
+    onkeydown: (e) => e.key === 'Enter' && !busy() && connect(si.token)
   })
+  const flow = si.flow
+  let main
+  if (flow)
+    main = [
+      h('p', {}, 'Allow access in the browser. This page moves on by itself when it is done.'),
+      h(
+        'p',
+        { class: 'note' },
+        flow.listening
+          ? 'If the browser shows "can\'t connect", copy the whole address from its bar and paste it here:'
+          : 'Port 47914 is in use on this computer: after you allow access, copy the whole address from the browser bar and paste it here:'
+      ),
+      h('input', {
+        class: 'field',
+        key: 'si-paste',
+        keep: true,
+        placeholder: `${REDIRECT}?code=…`,
+        value: flow.paste,
+        oninput: (e) => (flow.paste = e.target.value),
+        onkeydown: (e) => e.key === 'Enter' && finishSignIn()
+      }),
+      h(
+        'div',
+        { class: 'btns' },
+        h('button', { class: 'btn primary', disabled: busy(), onclick: finishSignIn }, 'Finish'),
+        h('button', { class: 'btn ghost', onclick: () => reopenBrowser(flow.url) }, 'Open the browser again'),
+        h('button', { class: 'btn ghost', onclick: cancelSignIn }, 'Cancel')
+      )
+    ]
+  else if (app && !si.editApp)
+    main = [
+      h('p', {}, `Your TickTick app (${app.clientId.length > 12 ? `${app.clientId.slice(0, 12)}…` : app.clientId}) is saved: sign in with it.`),
+      h(
+        'div',
+        { class: 'btns' },
+        h('button', { class: 'btn primary', disabled: busy(), onclick: signIn }, busy() ? 'Opening…' : 'Sign in with TickTick'),
+        h('button', { class: 'btn ghost', onclick: () => ((si.editApp = true), render()) }, 'Use another app'),
+        h('button', { class: 'btn ghost', onclick: forgetApp }, 'Forget the app')
+      )
+    ]
+  else
+    main = [
+      h('p', {}, 'Once: make your own TickTick app, paste its ID and secret, sign in. The secret and the token stay in your keychain (plugin storage when there is none).'),
+      h(
+        'ol',
+        { class: 'steps' },
+        h('li', {}, 'Open ', h('a', { onclick: () => orca.shell?.openExternal('https://developer.ticktick.com/manage') }, 'developer.ticktick.com/manage'), ' and sign in.'),
+        h('li', {}, 'Click "+ App Name", name it "Orca", Add.'),
+        h('li', {}, 'Open the app → Edit. OAuth redirect URL: ', h('code', {}, REDIRECT), ' exactly. Save.'),
+        h('li', {}, 'Copy the Client ID and the Client Secret here, then Sign in.')
+      ),
+      field('clientId', 'Client ID'),
+      field('clientSecret', 'Client secret', true),
+      h(
+        'div',
+        { class: 'btns' },
+        h('button', { class: 'btn primary', disabled: busy(), onclick: signIn }, busy() ? 'Opening…' : 'Sign in with TickTick'),
+        app ? h('button', { class: 'btn ghost', onclick: () => ((si.editApp = false), render()) }, 'Cancel') : null
+      )
+    ]
   return page(
     h(
       'div',
       { class: 'connect' },
       h('h1', {}, 'Connect TickTick'),
-      h('p', {}, 'The plugin checks the token with TickTick, then keeps it in your keychain.'),
-      input,
-      h('button', { class: 'btn primary', disabled: busy(), onclick: () => connect(input.value) }, busy() ? 'Connecting…' : 'Connect'),
+      main,
       h('div', { class: 'gap' }),
       errorBanner(),
       h(
-        'div',
-        { class: 'how' },
-        h('b', {}, 'Where do I get a token? '),
-        'Copy TICKTICK_ACCESS_TOKEN from the TickTick MCP .env file, or create an app on ',
-        h('a', { onclick: () => orca.shell?.openExternal('https://developer.ticktick.com/manage') }, 'developer.ticktick.com'),
-        ' and run its OAuth flow once.'
+        'details',
+        { class: 'how', open: si.tokenOpen, ontoggle: (e) => (si.tokenOpen = e.target.open) },
+        h('summary', {}, 'Or paste an access token'),
+        h('p', {}, 'A token you already have (for example TICKTICK_ACCESS_TOKEN of the TickTick MCP). The plugin checks it with TickTick first.'),
+        tokenInput,
+        h('button', { class: 'btn primary', disabled: busy(), onclick: () => connect(si.token) }, busy() ? 'Connecting…' : 'Connect')
       )
     )
   )
@@ -836,6 +970,13 @@ document.addEventListener('click', () => {
 
 orca.plugin.on('auth.changed', (payload) => {
   S.auth = payload
+  render()
+})
+// The browser came back to the worker: the sign-in ended, well or not.
+orca.plugin.on('auth.flow', ({ flowId, ok, error }) => {
+  if (S.signin.flow?.flowId !== flowId) return
+  if (ok) void signedIn(null)
+  else S.error = error ?? 'Sign-in failed.'
   render()
 })
 orca.plugin.on('task.upserted', ({ task }) => applyTask(task))

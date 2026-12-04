@@ -7,6 +7,17 @@ declare module 'orca' {
     'auth.status': { output: AuthStatus }
     /** Checks the token against TickTick, then stores it. */
     'auth.connect': { input: { token: string }; output: AuthStatus }
+    /**
+     * Starts a sign-in with your TickTick app: answers the address to open. New ID and secret are
+     * kept; empty ones use the saved app. `listening`: the worker waits for the browser's return.
+     */
+    'auth.start': { input: { clientId?: string; clientSecret?: string }; output: { flowId: string; url: string; listening: boolean } }
+    /** Finishes a sign-in with the address the browser landed on (http://localhost:47914/?code=…). */
+    'auth.finish': { input: { flowId: string; redirect: string }; output: AuthStatus }
+    /** Stops waiting for the browser's return. */
+    'auth.cancel': { output: { ok: true } }
+    /** Forgets the saved TickTick app. */
+    'auth.forgetApp': { output: AuthStatus }
     /** Forgets the stored token. */
     'auth.disconnect': { output: AuthStatus }
     /** Every project and every open task. Answers the kept copy at once; a copy older than 30 s
@@ -33,10 +44,17 @@ declare module 'orca' {
     /** A task was completed, deleted, or found gone in TickTick. */
     'task.removed': { id: string }
     'auth.changed': AuthStatus
+    /** A sign-in the worker finished by itself, or that failed. */
+    'auth.flow': { flowId: string; ok: boolean; error?: string }
   }
 }
 
-export type AuthStatus = { connected: boolean; storedIn: 'keychain' | 'storage' | null }
+export type AuthStatus = {
+  connected: boolean
+  storedIn: 'keychain' | 'storage' | null
+  /** Your TickTick app, when saved: one click signs in again. */
+  app?: { clientId: string } | null
+}
 
 export type TickProject = { id: string; name: string; color: string | null }
 
