@@ -15,6 +15,13 @@ function fakeTickTick(options: { inboxStatus?: number; projectStatus?: number; s
     new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
   const original = globalThis.fetch
   globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (String(input) === 'https://ticktick.com/oauth/token') {
+      const form = init?.body as URLSearchParams
+      calls.push({ method: 'POST', url: 'oauth/token', body: { code: form.get('code') } })
+      const basic = (init?.headers as Record<string, string>)?.Authorization
+      if (basic !== `Basic ${Buffer.from('cid:csecret').toString('base64')}`) return json({ error: 'invalid_client' }, 401)
+      return form.get('code') === 'c-ok' ? json({ access_token: 'good', token_type: 'bearer', expires_in: 15551999 }) : json({ error: 'invalid_grant' }, 400)
+    }
     const url = String(input).replace('https://api.ticktick.com/open/v1', '')
     const method = init?.method ?? 'GET'
     const body = init?.body ? JSON.parse(String(init.body)) : undefined
@@ -75,7 +82,7 @@ function fakeTickTick(options: { inboxStatus?: number; projectStatus?: number; s
     }
     return new Response('', { status: 404 })
   }) as typeof fetch
-  return { calls, tasks, restore: () => (globalThis.fetch = original) }
+  return { calls, tasks, realFetch: original, restore: () => (globalThis.fetch = original) }
 }
 
 let restore: (() => void) | null = null
@@ -86,7 +93,7 @@ test('refuses a bad token and stores nothing', async () => {
   restore = api.restore
   const worker = await mountWorker(main, { host: mockHost() })
   await assert.rejects(worker.request('auth.connect', { token: 'bad' }), /401/)
-  assert.deepEqual(await worker.request('auth.status'), { connected: false, storedIn: null })
+  assert.deepEqual(await worker.request('auth.status'), { connected: false, storedIn: null, app: null })
   await assert.rejects(worker.request('data.load', {}), /Not connected/)
   await worker.deactivate()
 })
@@ -97,7 +104,7 @@ test('connects, loads open tasks, and keeps the token out of plain storage when 
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   const status = await worker.request('auth.connect', { token: '  Bearer good ' })
-  assert.deepEqual(status, { connected: true, storedIn: 'keychain' })
+  assert.deepEqual(status, { connected: true, storedIn: 'keychain', app: null })
   assert.equal(host.data().secrets['ticktick.token'], 'good')
   assert.equal(host.data().storage['ticktick.token'], undefined)
 
@@ -116,9 +123,9 @@ test('falls back to plugin storage when there is no keychain', async () => {
   restore = api.restore
   const host = mockHost({ results: { 'secrets.protection': { status: 'unavailable' } } })
   const worker = await mountWorker(main, { host })
-  assert.deepEqual(await worker.request('auth.connect', { token: 'good' }), { connected: true, storedIn: 'storage' })
+  assert.deepEqual(await worker.request('auth.connect', { token: 'good' }), { connected: true, storedIn: 'storage', app: null })
   assert.equal(host.data().storage['ticktick.token'], 'good')
-  assert.deepEqual(await worker.request('auth.disconnect'), { connected: false, storedIn: null })
+  assert.deepEqual(await worker.request('auth.disconnect'), { connected: false, storedIn: null, app: null })
   assert.equal(host.data().storage['ticktick.token'], undefined)
   await worker.deactivate()
 })
@@ -366,8 +373,62 @@ test('a refused token in a background reload shows Connect', async () => {
   const worker = await mountWorker(main, { host: mockHost({ storage: { 'ticktick.token': 'revoked', 'ticktick.data': old } }) })
   await worker.request('data.load', {})
   for (let i = 0; i < 50 && !worker.posts.some((p) => p.event === 'auth.changed'); i++) await new Promise((r) => setTimeout(r, 5))
-  assert.deepEqual(worker.posts.find((p) => p.event === 'auth.changed')?.payload, { connected: false, storedIn: null })
+  assert.deepEqual(worker.posts.find((p) => p.event === 'auth.changed')?.payload, { connected: false, storedIn: null, app: null })
   // The next open says so at once, not after the backoff.
   await assert.rejects(worker.request('data.load', {}), (e: unknown) => (e as { code?: string }).code === 'not_permitted')
+  await worker.deactivate()
+})
+
+test('sign-in with your own TickTick app: address, code for a token, app kept for the next time', async () => {
+  const api = fakeTickTick()
+  restore = api.restore
+  const worker = await mountWorker(main, { host: mockHost() })
+  await assert.rejects(worker.request('auth.start', {}), /client ID and the client secret/)
+  await assert.rejects(worker.request('auth.start', { clientId: 'cid' }), /both/)
+  const { flowId, url } = await worker.request('auth.start', { clientId: ' cid ', clientSecret: 'csecret' })
+  const u = new URL(url)
+  assert.equal(u.origin + u.pathname, 'https://ticktick.com/oauth/authorize')
+  assert.equal(u.searchParams.get('redirect_uri'), 'http://localhost:47914/')
+  assert.equal(u.searchParams.get('scope'), 'tasks:read tasks:write')
+  const state = u.searchParams.get('state')
+  await assert.rejects(worker.request('auth.finish', { flowId, redirect: 'http://localhost:47914/?code=c-ok&state=other' }), /another sign-in/)
+  await assert.rejects(worker.request('auth.finish', { flowId, redirect: `http://localhost:47914/?code=c-bad&state=${state}` }), /Sign-in failed/)
+  // A failed finish lets a second paste try again.
+  const st = await worker.request('auth.finish', { flowId, redirect: `http://localhost:47914/?code=c-ok&state=${state}` })
+  assert.deepEqual(st, { connected: true, storedIn: st.storedIn, app: { clientId: 'cid' } })
+  assert.equal(api.calls.find((c) => c.url === 'oauth/token' && (c.body as Record<string, string>).code === 'c-ok')?.body && true, true)
+  // The secret never comes back to the panel; the next sign-in needs no ID or secret.
+  assert.ok(!JSON.stringify(st).includes('csecret'))
+  const again = await worker.request('auth.start', {})
+  assert.ok(again.url.includes('client_id=cid'))
+  assert.equal((await worker.request('auth.forgetApp')).app, null)
+})
+
+test('sign-in through the local port: the browser comes back, the token is kept, the port closes', async () => {
+  const api = fakeTickTick()
+  restore = api.restore
+  const worker = await mountWorker(main, { host: mockHost() })
+  const { url, listening } = await worker.request('auth.start', { clientId: 'cid', clientSecret: 'csecret' })
+  // Port 47914 held by something else (a real sign-in in Orca): this part cannot run here.
+  if (!listening) {
+    await worker.deactivate()
+    return
+  }
+  const state = new URL(url).searchParams.get('state')
+  // The real fetch, to the worker's own server (the fake only knows TickTick).
+  const local = (q: string) => api.realFetch(`http://127.0.0.1:47914/?${q}`)
+  assert.equal((await local('code=c-ok&state=wrong')).status, 404)
+  const back = await local(`code=c-ok&state=${state}`)
+  assert.equal(back.status, 200)
+  assert.match(await back.text(), /TickTick connected/)
+  for (let i = 0; i < 50 && !worker.posts.some((p) => p.event === 'auth.flow'); i++) await new Promise((r) => setTimeout(r, 5))
+  assert.equal((worker.posts.find((p) => p.event === 'auth.flow')?.payload as { ok?: boolean } | undefined)?.ok, true)
+  assert.equal((await worker.request('auth.status')).connected, true)
+  // A second start overtakes nothing now and listens again; Cancel frees the port.
+  const again = await worker.request('auth.start', {})
+  assert.equal(again.listening, true)
+  await worker.request('auth.cancel')
+  await new Promise((r) => setTimeout(r, 50))
+  await assert.rejects(local('code=x&state=y'))
   await worker.deactivate()
 })

@@ -763,3 +763,44 @@ h1.flat {
 .emoji {
   margin-right: 8px;
 }
+
+/* ---------- sign-in ---------- */
+
+.connect .btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 10px;
+}
+
+.connect .note {
+  font-size: 12px;
+}
+
+.connect .steps {
+  margin: 0 0 14px;
+  padding-left: 20px;
+  color: var(--muted);
+}
+
+.connect .steps li {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.connect code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--soft);
+  color: var(--fg);
+  user-select: all;
+}
+
+.connect details.how summary {
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.connect details.how p {
+  margin: 8px 0;
+}

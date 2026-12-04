@@ -15,8 +15,9 @@ with a `←` back button:
    the fields you touched are sent, so a change made elsewhere meanwhile is kept. Closing the
    panel within 2.5 s of the last key loses that last bit of typing.
 
-Before those, **Connect** asks for a TickTick Open API access token, checks it with TickTick, then
-keeps it in the OS keychain (plugin storage when the machine has no keychain).
+Before those, **Connect TickTick** signs in with your own TickTick app (steps below), or takes an
+access token you already have. The token is checked with TickTick, then kept in the OS keychain
+(plugin storage when the machine has no keychain).
 
 ## How it works
 
@@ -58,10 +59,21 @@ orca plugin install souhaibothmani/ticktick-orca --ref main
 
 Then close and open the panel. The plugin page shows the new version.
 
-## Token
+## Sign in (once)
 
-If you already use the TickTick MCP, copy `TICKTICK_ACCESS_TOKEN` from its `.env`. Otherwise
-create an app at https://developer.ticktick.com/manage and run its OAuth flow once.
+1. Open https://developer.ticktick.com/manage and sign in. Click **+ App Name**, name it "Orca".
+2. Open the app → **Edit**. OAuth redirect URL, exactly: `http://localhost:47914/`. Save.
+3. In the panel: paste the **Client ID** and **Client Secret**, then **Sign in with TickTick**. The
+   browser opens TickTick's consent page; allow access. It comes back to the plugin, which listens
+   on port 47914 for 10 minutes. If the browser shows "can't connect" (or the port is in use),
+   copy the whole address from the browser bar into the panel and press **Finish**.
+
+The app stays saved (ID in the plugin's storage, secret in the keychain): when TickTick ends the
+token (after about 180 days, or when you revoke it), **Sign in with TickTick** is one click.
+**Forget the app** removes it.
+
+**Or paste an access token**: if you already use the TickTick MCP, its `TICKTICK_ACCESS_TOKEN`
+in `.env` works too.
 
 ## Develop
 

@@ -10,9 +10,14 @@ import type {
   TickProject,
   TickTask
 } from './protocol'
+import { codeFrom, exchange, listen, makeFlow } from './oauth'
+import type { App, Flow, Listener } from './oauth'
 
 const API = 'https://api.ticktick.com/open/v1'
 const TOKEN_KEY = 'ticktick.token'
+/** Your TickTick app (developer.ticktick.com): its client ID in storage, its secret like the token. */
+const CLIENT_KEY = 'ticktick.clientId'
+const SECRET_KEY = 'ticktick.clientSecret'
 /** The last lists, kept in the plugin's storage so a start shows them at once. */
 const DATA_KEY = 'ticktick.data'
 /** A copy younger than this answers alone; an older one answers too, and a reload starts behind it. */
@@ -50,12 +55,41 @@ async function readToken(orca: OrcaWorkerApi): Promise<string | null> {
   return typeof stored === 'string' && stored ? stored : null
 }
 
+/** A secret: the keychain when Orca has one, else the plugin's storage. */
+async function readSecret(orca: OrcaWorkerApi, key: string): Promise<string | null> {
+  if (await useKeychain(orca)) {
+    const value = await orca.secrets.get(key)
+    if (value) return value
+  }
+  const stored = await orca.storage.get(key)
+  return typeof stored === 'string' && stored ? stored : null
+}
+
+async function writeSecret(orca: OrcaWorkerApi, key: string, value: string): Promise<'keychain' | 'storage'> {
+  if (await useKeychain(orca)) {
+    await orca.secrets.set(key, value)
+    await orca.storage.delete(key)
+    return 'keychain'
+  }
+  await orca.storage.set(key, value)
+  return 'storage'
+}
+
+/** The saved TickTick app, when its ID and secret are both there. */
+async function savedApp(orca: OrcaWorkerApi): Promise<App | null> {
+  const clientId = await orca.storage.get(CLIENT_KEY)
+  const clientSecret = await readSecret(orca, SECRET_KEY)
+  return typeof clientId === 'string' && clientId && clientSecret ? { clientId, clientSecret } : null
+}
+
 async function status(orca: OrcaWorkerApi): Promise<AuthStatus> {
+  const app = await savedApp(orca)
+  const appInfo = app ? { clientId: app.clientId } : null
   const keychain = await useKeychain(orca)
-  if (keychain && (await orca.secrets.get(TOKEN_KEY))) return { connected: true, storedIn: 'keychain' }
+  if (keychain && (await orca.secrets.get(TOKEN_KEY))) return { connected: true, storedIn: 'keychain', app: appInfo }
   const stored = await orca.storage.get(TOKEN_KEY)
-  if (typeof stored === 'string' && stored) return { connected: true, storedIn: 'storage' }
-  return { connected: false, storedIn: null }
+  if (typeof stored === 'string' && stored) return { connected: true, storedIn: 'storage', app: appInfo }
+  return { connected: false, storedIn: null, app: appInfo }
 }
 
 async function call<T>(token: string, method: string, path: string, body?: unknown): Promise<T> {
@@ -142,6 +176,13 @@ async function loadAll(token: string): Promise<TickData> {
     .map(toTask)
     .filter((t) => t.status === 0)
   return { projects, tasks, loadedAt: Date.now() }
+}
+
+/** A sign-in waiting for the browser: closed when Orca stops the plugin. */
+let stopSignIn: (() => void) | null = null
+export function deactivate(): void {
+  stopSignIn?.()
+  stopSignIn = null
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -256,7 +297,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         // A refused token shows Connect, as a load the panel waits for would.
         if (e.code === 'not_permitted') {
           refused = true
-          orca.panels.post('auth.changed', { connected: false, storedIn: null })
+          // The saved app stays: "Sign in with TickTick" is one click.
+          void savedApp(orca)
+            .catch(() => null)
+            .then((app) => orca.panels.post('auth.changed', { connected: false, storedIn: null, app: app ? { clientId: app.clientId } : null }))
         }
       }
     )
@@ -303,21 +347,112 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('auth.status', () => status(orca))
 
-  orca.panels.handle('auth.connect', async ({ token: value }) => {
-    const clean = value.trim().replace(/^Bearer\s+/i, '')
-    if (!clean) throw fail('invalid_params', 'Paste a token first.')
+  /** Checks a token with TickTick, then keeps it: from a paste or from the sign-in. */
+  async function keepToken(clean: string): Promise<AuthStatus> {
     // Prove the token works before keeping it.
     await call(clean, 'GET', '/project')
-    if (await useKeychain(orca)) {
-      await orca.secrets.set(TOKEN_KEY, clean)
-      await orca.storage.delete(TOKEN_KEY)
-    } else {
-      await orca.storage.set(TOKEN_KEY, clean)
-    }
+    await writeSecret(orca, TOKEN_KEY, clean)
     await forget()
     const result = await status(orca)
     orca.panels.post('auth.changed', result)
     orca.log(`connected, token kept in ${result.storedIn}`)
+    return result
+  }
+
+  orca.panels.handle('auth.connect', async ({ token: value }) => {
+    const clean = value.trim().replace(/^Bearer\s+/i, '')
+    if (!clean) throw fail('invalid_params', 'Paste a token first.')
+    return keepToken(clean)
+  })
+
+  // ---------- sign-in with your own TickTick app ----------
+
+  type Pending = { flow: Flow; app: App; listener: Listener | null; finishing: Promise<AuthStatus> | null }
+  let pending: Pending | null = null
+  /** Starts in order: a start overtaken by a newer one closes its own listener. */
+  let startSeq = 0
+  const stopPending = () => {
+    pending?.listener?.close()
+    pending = null
+  }
+  stopSignIn = stopPending
+
+  /** The browser's return (or a paste): one finish runs; a failed one lets a second try. */
+  function finish(flowId: string, redirect: string): Promise<AuthStatus> {
+    const p = pending
+    if (!p || p.flow.id !== flowId) return Promise.reject(fail('conflict', 'This sign-in ended. Start again.'))
+    if (!p.finishing) {
+      const run = (async () => keepToken(await exchange(p.app, codeFrom(p.flow, redirect))))()
+      p.finishing = run
+      run.then(
+        () => {
+          p.listener?.close()
+          if (pending === p) pending = null
+          orca.panels.post('auth.flow', { flowId, ok: true })
+        },
+        (e: Error) => {
+          if (p.finishing === run) p.finishing = null
+          orca.panels.post('auth.flow', { flowId, ok: false, error: e.message })
+        }
+      )
+    }
+    return p.finishing
+  }
+
+  orca.panels.handle('auth.start', async ({ clientId, clientSecret }) => {
+    const id = (clientId ?? '').trim()
+    const secret = (clientSecret ?? '').trim()
+    // New values are kept; empty ones use the app saved before.
+    if (id || secret) {
+      if (!id || !secret) throw fail('invalid_params', 'Paste both the client ID and the client secret.')
+      await orca.storage.set(CLIENT_KEY, id)
+      await writeSecret(orca, SECRET_KEY, secret)
+    }
+    const app = await savedApp(orca)
+    if (!app) throw fail('invalid_params', 'Paste the client ID and the client secret of your TickTick app.')
+    // One sign-in at a time: an older one stops listening (the port is fixed).
+    const seq = ++startSeq
+    stopPending()
+    const flow = makeFlow(app)
+    const listener = await listen(
+      async (url) => {
+        try {
+          await finish(flow.id, url)
+          return null
+        } catch (e) {
+          return (e as Error).message
+        }
+      },
+      (params) => params.get('state') === flow.state,
+      (m) => orca.log(m)
+    )
+    if (seq !== startSeq) {
+      // A newer start came while this one opened the port: it gives way.
+      listener?.close()
+      throw fail('conflict', 'Another sign-in started.')
+    }
+    pending = { flow, app, listener, finishing: null }
+    return { flowId: flow.id, url: flow.url, listening: listener !== null }
+  })
+
+  orca.panels.handle('auth.finish', ({ flowId, redirect }) => finish(flowId, redirect))
+
+  /** Stops waiting for the browser (Cancel in the panel). */
+  orca.panels.handle('auth.cancel', () => {
+    startSeq++
+    stopPending()
+    return { ok: true as const }
+  })
+
+  /** Forgets the saved TickTick app (the token stays until Disconnect). */
+  orca.panels.handle('auth.forgetApp', async () => {
+    startSeq++
+    stopPending()
+    await orca.storage.delete(CLIENT_KEY)
+    if (await useKeychain(orca)) await orca.secrets.delete(SECRET_KEY)
+    await orca.storage.delete(SECRET_KEY)
+    const result = await status(orca)
+    orca.panels.post('auth.changed', result)
     return result
   })
 

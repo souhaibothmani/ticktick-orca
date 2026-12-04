@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ticktick-orca",
   "name": "TickTick",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "TickTick in the Orca sidebar: see your lists, tick, add, edit and delete tasks.",
   "engines": {
     "orca": ">=1.4.274"
