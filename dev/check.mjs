@@ -30,6 +30,41 @@ if ((await page.evaluate(() => document.activeElement?.getAttribute('aria-label'
 
 await page.click('[aria-label="Complete Verifica LINK offerta"]'); await snap('3-confirm')
 await page.click('text=Cancel')
+
+// The row's Copy button copies the task (title, due, priority) and neither opens nor completes it.
+await page.evaluate(() => {
+  window.__copies = []
+  const orig = document.execCommand.bind(document)
+  document.execCommand = (cmd, ...rest) => {
+    if (cmd === 'copy') window.__copies.push(document.activeElement?.value)
+    return orig(cmd, ...rest)
+  }
+})
+const copyRow = page.locator('.task', { hasText: 'Verifica LINK offerta' }).locator('[aria-label="Copy task"]')
+await page.mouse.move(0, 0)
+if ((await copyRow.evaluate((b) => getComputedStyle(b).opacity)) !== '0') fail('row Copy button shown without hover')
+await page.locator('.task', { hasText: 'Verifica LINK offerta' }).hover()
+await copyRow.click(); await page.waitForTimeout(100); await snap('2b-copied')
+const copied = await page.evaluate(() => window.__copies.at(-1))
+const today = new Date()
+const dayText = `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][today.getDay()]} ${today.getDate()} ${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][today.getMonth()]} ${today.getFullYear()}`
+if (copied !== `Verifica LINK offerta\nDue: ${dayText}\nPriority: High`) fail('row copy text wrong: ' + JSON.stringify(copied))
+if (!(await page.isVisible('[aria-label="Add task"]'))) fail('row Copy opened the task')
+if (await page.isVisible('text=Complete “Verifica LINK offerta”?')) fail('row Copy asked to complete the task')
+if (!(await copyRow.evaluate((b) => b.classList.contains('on')))) fail('row Copy shows no check after copying')
+await page.waitForTimeout(1700)
+if (await copyRow.evaluate((b) => b.classList.contains('on'))) fail('row Copy check did not go away')
+// By keyboard: the button takes the focus (and shows), Enter copies and stays on the list.
+await page.mouse.move(0, 0)
+await page.locator('.task', { hasText: 'Planifichiamo PUNTI DISCUSSIONE' }).focus(); await page.keyboard.press('Tab'); await page.keyboard.press('Tab')
+const focused = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))
+if (focused !== 'Copy task') fail('Tab from a row does not reach its Copy button: ' + focused)
+else {
+  if ((await page.evaluate(() => getComputedStyle(document.activeElement).opacity)) !== '1') fail('focused row Copy button not shown')
+  await page.keyboard.press('Enter'); await page.waitForTimeout(100)
+  if ((await page.evaluate(() => window.__copies.at(-1))) !== 'Planifichiamo PUNTI DISCUSSIONE\nPriority: Medium\n\nx') fail('keyboard copy text wrong')
+  if (!(await page.isVisible('[aria-label="Add task"]'))) fail('Enter on Copy opened the task')
+}
 await page.click('button.section'); await page.waitForTimeout(200)
 await page.locator('[data-k="body"]').evaluate((b) => (b.scrollTop = 9999)); await snap('4-completed')
 await page.locator('[data-k="body"]').evaluate((b) => (b.scrollTop = 0))
@@ -51,6 +86,10 @@ if ((await page.inputValue('[aria-label="Description"]')) === val) fail('undo di
 await page.click('.back'); await page.waitForTimeout(300)
 
 await page.click('text=nuova implemenazione'); await snap('5-task')
+// The task page's Copy button copies what the page shows.
+await page.click('.detail-bar [aria-label="Copy task"]'); await page.waitForTimeout(100)
+if ((await page.evaluate(() => window.__copies.at(-1))) !== 'nuova implemenazione di "inserimento lead dopo richiesta cliente" -> slack\n\nciao come stai') fail('task page copy text wrong: ' + JSON.stringify(await page.evaluate(() => window.__copies.at(-1))))
+if (!(await page.isVisible('.detail-bar .copy.on'))) fail('task page Copy shows no check')
 await page.click('[aria-label="Title"]'); await page.keyboard.press('End'); await page.keyboard.press('Enter')
 if ((await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))) !== 'Description') fail('Enter in title did not move to description')
 await page.click('[aria-label="Priority"]'); await snap('6-priority')

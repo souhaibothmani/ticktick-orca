@@ -14,6 +14,8 @@ import {
   tasksOf,
   touched,
   keptState,
+  copyTextOf,
+  toTickDate,
   FIELDS
 } from './logic.js'
 import { keep, kept, keptLoaded, loadKept, onKeptLate } from './keep.js'
@@ -36,6 +38,7 @@ const ICONS = {
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
   note: '<path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   repeat: '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>'
 }
 
@@ -98,6 +101,8 @@ const S = {
   saveState: 'saved',
   deleteArmed: false,
   menu: null,
+  /** The copy button that just copied (its key): it shows a check for a moment. */
+  copied: null,
   /** What is typed in "Add task", kept across redraws; `adding` while it is being created. */
   newTitle: '',
   adding: false,
@@ -739,6 +744,83 @@ function checkbox(task, onclick, { on = false, disabled = false, title } = {}) {
   )
 }
 
+// ---------- copy ----------
+
+/**
+ * Puts `text` on the clipboard; answers whether it worked. Orca's frame denies every permission,
+ * so the clipboard API fails there; a copy from a hidden field during the click needs none.
+ */
+function copyText(text) {
+  const keep = document.activeElement
+  const field = h('textarea', { readonly: true, 'aria-hidden': 'true' })
+  field.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0'
+  field.value = text
+  document.body.append(field)
+  field.select()
+  let done = false
+  try {
+    done = document.execCommand('copy')
+  } catch {}
+  field.remove()
+  keep?.focus?.({ preventScroll: true })
+  if (!done) void navigator.clipboard?.writeText(text).catch(() => undefined)
+  return done
+}
+
+/** Read out "Copied" to a screen reader; outside the redrawn tree so it is not replaced. */
+const live = h('div', { class: 'sr-only', role: 'status', 'aria-live': 'polite' })
+document.body.append(live)
+let copiedTimer = 0
+const COPY_FAILED = 'Could not copy the task.'
+
+/** A Copy button: copies `textOf()` on click and turns into a check for 1.5 s. */
+function copyButton(key, textOf, cls = '') {
+  const on = S.copied === key
+  return h(
+    'button',
+    {
+      class: `icon-btn copy${cls ? ' ' + cls : ''}${on ? ' on' : ''}`,
+      key,
+      title: on ? 'Copied' : 'Copy task',
+      'aria-label': 'Copy task',
+      onclick: (e) => {
+        // Not the row's click: copying neither opens nor completes the task.
+        e.stopPropagation()
+        // Stopped here, so the document's click does not close the priority menu: close it now.
+        S.menu = null
+        if (!copyText(textOf())) {
+          S.error = COPY_FAILED
+          return render()
+        }
+        if (S.error === COPY_FAILED) S.error = null
+        S.copied = key
+        live.textContent = ''
+        requestAnimationFrame(() => (live.textContent = 'Copied'))
+        clearTimeout(copiedTimer)
+        copiedTimer = setTimeout(() => {
+          S.copied = null
+          render()
+        }, 1500)
+        render()
+      }
+    },
+    icon(on ? 'check' : 'copy')
+  )
+}
+
+/** The task page as shown: what is typed, with TickTick's time kept while the day is untouched. */
+function shownTask(task, d) {
+  const due = touched(d, 'due') ? (d.due.trim() ? toTickDate(d.due) : null) : task.dueDate
+  return {
+    ...task,
+    title: d.title,
+    content: d.content,
+    priority: Number(d.priority),
+    dueDate: due,
+    isAllDay: touched(d, 'due') ? true : task.isAllDay
+  }
+}
+
 // ---------- screens ----------
 
 function connectScreen() {
@@ -904,7 +986,8 @@ function taskRow(list, task) {
     h('div', { class: 'text' }, h('div', { class: 'title' }, task.title || 'Untitled')),
     task.content.trim() ? h('span', { class: 'note', title: 'Has a description' }, icon('note')) : null,
     task.repeatFlag ? h('span', { class: 'note', title: 'Repeats' }, icon('repeat')) : null,
-    due ? h('span', { class: `due ${due.kind}` }, due.label) : null
+    due ? h('span', { class: `due ${due.kind}` }, due.label) : null,
+    copyButton(`copy-${task.id}`, () => copyTextOf(task), 'row-action')
   )
 }
 
@@ -1167,6 +1250,7 @@ function taskScreen(list) {
           : null,
         task.repeatFlag ? h('span', { class: 'repeat', title: 'Repeats' }, icon('repeat')) : null,
         h('div', { class: 'spacer' }),
+        copyButton('copy-page', () => copyTextOf(shownTask(task, S.draft ?? d))),
         h(
           'div',
           { class: 'anchor' },

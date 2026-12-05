@@ -198,3 +198,27 @@ export function keptState(f, value, base, now) {
   if (f === 'title' ? value.trim() === now : value === now) return 'saved'
   return base === now ? 'keep' : 'changed'
 }
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const PRIORITY_NAME = { 1: 'Low', 3: 'Medium', 5: 'High' }
+
+/**
+ * A task as plain text for the clipboard: the title, then "Due:" and "Priority:" when set, then
+ * the description after an empty line. The due day reads "Fri 5 Dec 2026", with ", 14:00" when
+ * the task has a time.
+ * @param {TickTask} task
+ */
+export function copyTextOf(task) {
+  const lines = [task.title.trim() || 'Untitled']
+  const due = parseDue(task.dueDate)
+  if (due) {
+    const day = `${WEEKDAYS[due.getDay()]} ${due.getDate()} ${MONTHS[due.getMonth()]} ${due.getFullYear()}`
+    lines.push(`Due: ${day}${task.isAllDay ? '' : `, ${pad(due.getHours())}:${pad(due.getMinutes())}`}`)
+  }
+  if (PRIORITY_NAME[task.priority]) lines.push(`Priority: ${PRIORITY_NAME[task.priority]}`)
+  // Empty lines around the description go; the indent of its first line stays.
+  const body = (task.content || '').replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd()
+  if (body) lines.push('', body)
+  return lines.join('\n')
+}

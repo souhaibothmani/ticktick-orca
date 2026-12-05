@@ -331,6 +331,40 @@ h1 .count {
   height: 14px;
 }
 
+/* Row actions: hidden until the row is hovered or something in it has the keyboard focus. */
+.task .row-action {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin: -2px -2px -2px 0;
+  opacity: 0;
+}
+
+.task .row-action svg {
+  width: 14px;
+  height: 14px;
+}
+
+.task:hover .row-action,
+.task:focus-within .row-action,
+.task .row-action.on {
+  opacity: 1;
+}
+
+/* A copy that worked: the icon is a check for a moment. */
+.icon-btn.copy.on {
+  color: var(--primary);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
 /* The checkbox: an empty rounded square coloured by priority, like TickTick. */
 .check {
   flex: none;

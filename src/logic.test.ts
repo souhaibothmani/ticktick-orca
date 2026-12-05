@@ -137,3 +137,18 @@ test('keptState: a kept edit is sent only over the value it was made on', () => 
   assert.equal(L.keptState('title', 'Hello ', 'Hell', 'Hello'), 'saved', 'TickTick trims the title')
   assert.equal(L.keptState('due', '', '2026-12-01', '2026-12-01'), 'keep', 'a cleared date')
 })
+
+test('copy text: title, due and priority when set, then the description', () => {
+  assert.equal(L.copyTextOf(task({ content: '' })), 'ISTAT')
+  assert.equal(L.copyTextOf(task({ title: '  ', content: '  ' })), 'Untitled')
+  assert.equal(L.copyTextOf(task({ content: '\n\n  first line\nsecond line \n' })), 'ISTAT\n\n  first line\nsecond line')
+  const at = new Date(2026, 11, 5, 14, 0).toISOString().slice(0, 19) + '+0000'
+  assert.equal(
+    L.copyTextOf(task({ title: 'Call the bakery', dueDate: at, isAllDay: false, priority: 5, content: 'Ask about Saturday.' })),
+    'Call the bakery\nDue: Sat 5 Dec 2026, 14:00\nPriority: High\n\nAsk about Saturday.'
+  )
+  const day = L.toTickDate('2026-12-07')
+  assert.equal(L.copyTextOf(task({ dueDate: day, content: '' })), 'ISTAT\nDue: Mon 7 Dec 2026')
+  assert.equal(L.copyTextOf(task({ priority: 1, content: '' })), 'ISTAT\nPriority: Low')
+  assert.equal(L.copyTextOf(task({ priority: 3, content: '' })), 'ISTAT\nPriority: Medium')
+})
