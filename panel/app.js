@@ -19,6 +19,7 @@ import {
   FIELDS
 } from './logic.js'
 import { keep, kept, keptLoaded, loadKept, onKeptLate } from './keep.js'
+import { installAccents } from './accent.js'
 
 const orca = window.orca
 const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -1406,3 +1407,6 @@ async function start() {
   if (status?.connected) void load()
 }
 void start()
+
+// Hold a vowel for its Italian accent (à è ì ò ù, then é), in every text box.
+installAccents()

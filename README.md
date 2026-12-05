@@ -19,6 +19,21 @@ Before those, **Connect TickTick** signs in with your own TickTick app (steps be
 access token you already have. The token is checked with TickTick, then kept in the OS keychain
 (plugin storage when the machine has no keychain).
 
+## Accents by holding a vowel
+
+In every text box of the panel, hold a, e, i, o or u for a moment: the letter becomes à, è, ì, ò
+or ù (Italian accents), and no "eeee" comes out. Hold e longer and è becomes é (perché). Capitals
+work the same (È). A short press types the plain letter; Cmd+Z (Ctrl+Z on Linux) undoes one accent at a time.
+
+On a Mac, holding a key opens macOS's own accent menu by default instead of repeating it. For the
+plugin's direct accents, turn that off once and restart Orca:
+
+```sh
+defaults write -g ApplePressAndHoldEnabled -bool false
+```
+
+(`-bool true` brings the menu back.)
+
 ## How it works
 
 - `panel/index.html`, `panel/app.js`, `panel/style.css`: the screens, plain DOM in Orca's sandboxed
