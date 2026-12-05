@@ -129,3 +129,11 @@ test('followTask: news from elsewhere reaches untouched fields only, and keeps a
   // Then only the description is sent: the priority set elsewhere is not overwritten.
   assert.deepEqual(L.patchOf(next, elsewhere, 'Europe/Rome').patch, { id: 't1', projectId: 'p1', content: 'typed here' })
 })
+
+test('keptState: a kept edit is sent only over the value it was made on', () => {
+  assert.equal(L.keptState('content', 'typed', 'old', 'old'), 'keep')
+  assert.equal(L.keptState('content', 'typed', 'old', 'typed'), 'saved')
+  assert.equal(L.keptState('content', 'typed', 'old', 'changed elsewhere'), 'changed')
+  assert.equal(L.keptState('title', 'Hello ', 'Hell', 'Hello'), 'saved', 'TickTick trims the title')
+  assert.equal(L.keptState('due', '', '2026-12-01', '2026-12-01'), 'keep', 'a cleared date')
+})

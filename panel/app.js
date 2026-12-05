@@ -11,12 +11,15 @@ import {
   patchOf,
   shortDate,
   splitName,
-  tasksOf
+  tasksOf,
+  touched,
+  keptState,
+  FIELDS
 } from './logic.js'
+import { keep, kept, keptLoaded, loadKept, onKeptLate } from './keep.js'
 
 const orca = window.orca
 const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
-const NAV_KEY = 'ticktick.nav'
 
 // ---------- icons (lucide paths, drawn inline: the frame has no network) ----------
 
@@ -70,22 +73,20 @@ function h(tag, props, ...children) {
 
 // ---------- state ----------
 
-function loadNav() {
-  try {
-    const nav = JSON.parse(localStorage.getItem(NAV_KEY) || 'null')
-    // The task page is not restored (its edits are not kept): reopen on its list.
-    if (nav && nav.screen === 'task') return { screen: 'tasks', list: nav.list }
-    if (nav && (nav.screen === 'tasks' || nav.screen === 'lists')) return nav
-  } catch {}
-  return { screen: 'lists' }
-}
-
 const S = {
   auth: null,
   data: null,
-  nav: loadNav(),
+  /** Set from the kept screen once it is loaded (see start). */
+  nav: { screen: 'lists' },
   pending: 0,
   error: null,
+  /**
+   * A restored draft waits for a fresh read before anything is sent: { taskId, base }, with
+   * TickTick's value each restored field was typed over.
+   */
+  waitFresh: null,
+  /** The first load of a restored screen failed: its loading screen offers Refresh. */
+  restoreFailed: false,
   /** The task whose tick waits for "Complete" or "Cancel". */
   confirmTick: null,
   /** Completed tasks of the open list, loaded when its section opens. */
@@ -107,10 +108,214 @@ const S = {
 function go(nav) {
   S.nav = nav
   S.menu = null
-  try {
-    localStorage.setItem(NAV_KEY, JSON.stringify(nav))
-  } catch {}
+  keep('nav', nav)
   render()
+}
+
+// ---------- kept across panel switches (keep.js) ----------
+// 'nav': { screen, list?, taskId? }. 'drafts': { 'task:<id>': { at, fields: { title?, ... },
+// base: { title?, ... } }, 'add:<list>': { at, text } }: only what TickTick does not have yet.
+// `base` is TickTick's value each field was typed over: a kept field is sent only over that value.
+
+const MAX_DRAFTS = 30
+const MAX_TEXT = 20_000
+/** All drafts together stay under this many characters (keep.js refuses the whole state past 400,000). */
+const MAX_DRAFT_CHARS = 300_000
+/** A draft older than a day is dropped: what it was typed over is likely gone. */
+const DRAFT_MS = 24 * 60 * 60 * 1000
+const DROPPED = 'Unsaved edit dropped: the task changed in TickTick.'
+
+/** The kept screen, when it has the shape this panel writes. */
+function keptNav() {
+  const nav = kept('nav')
+  if (!nav || typeof nav !== 'object' || typeof nav.list !== 'string') return { screen: 'lists' }
+  if (nav.screen === 'tasks') return { screen: 'tasks', list: nav.list }
+  if (nav.screen === 'task' && typeof nav.taskId === 'string') return { screen: 'task', list: nav.list, taskId: nav.taskId }
+  return { screen: 'lists' }
+}
+
+/**
+ * Draft changes made before the stored parts came in (a slow or failing storage): id -> draft, or
+ * null for a removal. Writing the drafts then would wipe the saved ones, so they wait here and go
+ * on top of the stored drafts when those come in (mergeEarly).
+ */
+let early = null
+/** Per task draft in `early`: the fields changed this session. Only those replace the stored ones. */
+const earlyFields = new Map()
+/** The stored drafts are in and the early changes merged into them: drafts are written from now. */
+let draftsReady = false
+
+/** The kept drafts younger than a day, with the early changes on top. */
+function keptDrafts() {
+  const d = kept('drafts')
+  const all = d && typeof d === 'object' && !Array.isArray(d) ? { ...d } : {}
+  if (early) for (const [id, v] of Object.entries(early)) v === null ? delete all[id] : (all[id] = v)
+  const since = Date.now() - DRAFT_MS
+  return Object.fromEntries(Object.entries(all).filter(([, v]) => v && typeof v === 'object' && v.at > since))
+}
+
+/**
+ * The stored drafts are in: the early changes go on top of them and are written. Runs right after
+ * loadKept(), or from keep.js in the same task the late parts come in (no key or click between).
+ */
+function mergeEarly() {
+  const pending = early
+  early = null
+  draftsReady = true
+  if (!pending) return
+  const d = kept('drafts')
+  const all = d && typeof d === 'object' && !Array.isArray(d) ? { ...d } : {}
+  for (const [id, v] of Object.entries(pending)) {
+    const stored = all[id]
+    if (id.startsWith('task:') && stored?.fields && typeof stored.fields === 'object' && stored.base && typeof stored.base === 'object') {
+      // Field by field: a stored field not changed this session stays (checked against TickTick
+      // on the next open, as usual).
+      const fields = { ...stored.fields }
+      const base = { ...stored.base }
+      for (const f of earlyFields.get(id) ?? []) {
+        delete fields[f]
+        delete base[f]
+      }
+      if (v) {
+        Object.assign(fields, v.fields)
+        Object.assign(base, v.base)
+      }
+      if (Object.keys(fields).length) all[id] = { at: v?.at ?? stored.at, fields, base }
+      else delete all[id]
+    } else v === null ? delete all[id] : (all[id] = v)
+  }
+  earlyFields.clear()
+  keepDrafts(all)
+}
+onKeptLate(mergeEarly)
+
+/** Writes the drafts; past 30 or 300,000 characters, the oldest go. */
+function keepDrafts(all) {
+  const ids = Object.keys(all).sort((a, b) => (all[b].at || 0) - (all[a].at || 0))
+  for (const old of ids.slice(MAX_DRAFTS)) delete all[old]
+  for (const old of ids.slice(0, MAX_DRAFTS).reverse()) {
+    if (JSON.stringify(all).length < MAX_DRAFT_CHARS) break
+    delete all[old]
+  }
+  keep('drafts', Object.keys(all).length ? all : undefined)
+}
+
+/** Sets one draft (undefined drops it). */
+function keepDraft(id, value) {
+  if (!draftsReady) {
+    // A removal only for a draft changed this session: the stored one was never shown (tasks
+    // gone in TickTick are dropped by pruneDrafts).
+    if (value === undefined && !(early && id in early)) return
+    early = { ...early, [id]: value === undefined ? null : { ...value, at: Date.now() } }
+    if (id.startsWith('task:') && value) earlyFields.set(id, new Set([...(earlyFields.get(id) ?? []), ...Object.keys(value.fields)]))
+    return
+  }
+  const all = keptDrafts()
+  if (value === undefined) {
+    if (!(id in all)) return
+    delete all[id]
+  } else all[id] = { ...value, at: Date.now() }
+  keepDrafts(all)
+}
+
+/**
+ * Drops the drafts of tasks and lists a fresh read does not have (completed or deleted outside
+ * Orca, or another account after a new sign-in), and the ones older than a day.
+ */
+function pruneDrafts() {
+  // Not before the stored drafts are in: the next fresh read prunes them.
+  if (!S.data || !draftsReady) return
+  const tasks = new Set(S.data.tasks.map((t) => t.id))
+  const lists = new Set(S.data.projects.map((p) => p.id))
+  const stored = kept('drafts')
+  const all = keptDrafts()
+  for (const id of Object.keys(all)) {
+    const ref = id.slice(id.indexOf(':') + 1)
+    if (id.startsWith('task:') ? !tasks.has(ref) : !lists.has(ref)) delete all[id]
+  }
+  if (stored && typeof stored === 'object' && Object.keys(stored).length !== Object.keys(all).length) keepDrafts(all)
+}
+
+/** What "Add task" held for a list. */
+function keptAdd(list) {
+  const text = keptDrafts()[`add:${list}`]?.text
+  return typeof text === 'string' ? text : ''
+}
+
+function keepAdd(list, text) {
+  keepDraft(`add:${list}`, text && text.length <= MAX_TEXT ? { text } : undefined)
+}
+
+/**
+ * The open task's fields that TickTick does not have yet. A field longer than 20,000 characters
+ * is not kept: a cut text would be saved over the real one.
+ */
+function keepTaskDraft() {
+  const d = S.draft
+  if (!d) return
+  const fields = {}
+  const base = {}
+  for (const f of FIELDS)
+    if (touched(d, f) && d[f].length <= MAX_TEXT) {
+      fields[f] = d[f]
+      // While a restored field waits for a fresh read, its base stays the one it was typed over.
+      base[f] = S.waitFresh?.taskId === d.taskId && f in S.waitFresh.base ? S.waitFresh.base[f] : d.base[f]
+    }
+  keepDraft(`task:${d.taskId}`, Object.keys(fields).length ? { fields, base } : undefined)
+}
+
+/**
+ * The task page's draft: TickTick's fields, with the kept unsaved ones on top unless TickTick has
+ * them already. `base` holds the values they were typed over (the kept fields). A field TickTick
+ * shows a third value for is kept too, locked: this copy can be the worker's older cache, and
+ * followOpen decides on the fresh read.
+ */
+function draftOf(task) {
+  const now = fieldsOf(task)
+  const draft = { ...now, taskId: task.id, base: now }
+  const base = {}
+  const k = keptDrafts()[`task:${task.id}`]
+  if (k && typeof k.fields === 'object' && k.fields && typeof k.base === 'object' && k.base)
+    for (const f of FIELDS) {
+      const value = k.fields[f]
+      if (typeof value !== 'string' || typeof k.base[f] !== 'string') continue
+      if (keptState(f, value, k.base[f], now[f]) === 'saved') continue
+      draft[f] = value
+      base[f] = k.base[f]
+    }
+  return { draft, base }
+}
+
+/**
+ * The open task as TickTick has it now (a fresh read, a save's answer, another panel's save): the
+ * restored fields go through the kept-edit check again, then the draft follows the task. The
+ * restored edits wait for the typing pause only from here.
+ */
+function followOpen(task, fresh) {
+  const wait = S.waitFresh
+  const settle = fresh && wait?.taskId === task.id
+  if (settle) {
+    const now = fieldsOf(task)
+    const d = { ...S.draft, base: { ...S.draft.base } }
+    for (const f of Object.keys(wait.base)) {
+      const state = keptState(f, d[f], wait.base[f], now[f])
+      if (state !== 'keep') d[f] = now[f]
+      d.base[f] = now[f]
+      if (state === 'changed') S.error = DROPPED
+    }
+    S.draft = d
+    S.waitFresh = null
+    // The fields were readonly: the one with the cursor shows the draft too, so it takes the new value.
+    setAll = true
+  }
+  S.draft = followTask(S.draft, task)
+  keepTaskDraft()
+  if (settle) {
+    clearTimeout(saveTimer)
+    const { patch, held } = patchOf(S.draft, task, ZONE)
+    setSaveState(patch ? 'pending' : held ? 'invalid' : 'saved')
+    if (patch) saveTimer = setTimeout(() => void flush(), 2500)
+  }
 }
 
 const busy = () => S.pending > 0
@@ -152,7 +357,7 @@ async function run(work, quiet = false) {
     // A reload that landed while a change was on its way is taken now, after the change.
     if (S.pending === 0 && reloadWanted && !stale) {
       reloadWanted = false
-      setTimeout(() => void load(false, true), 0)
+      setTimeout(() => void load(false, true, true), 0)
     }
     // Next tick: the caller must read `lastCode` before the reload resets it.
     if (stale) setTimeout(() => void load(true, true), 0)
@@ -161,18 +366,64 @@ async function run(work, quiet = false) {
 
 const request = (name, input) => orca.plugin.request(name, input)
 
-async function load(fresh = false, quiet = false) {
+/**
+ * `news`: the answer is TickTick's copy now (a fresh read, or the worker's copy right after another
+ * panel reloaded), not a cache that may be older than what was kept.
+ */
+async function load(fresh = false, quiet = false, news = fresh) {
   const answer = await run(() => request('data.load', { fresh }), quiet)
-  if (!answer) return
+  if (!answer) {
+    if (restoring) S.restoreFailed = true
+    // A restored draft that could not be checked stays unsent and locked; Refresh tries again.
+    if (S.waitFresh && S.waitFresh.taskId === S.draft?.taskId) setSaveState('failed')
+    render()
+    return
+  }
+  S.restoreFailed = false
   S.data = answer
   const open = S.draft && answer.tasks.find((t) => t.id === S.draft.taskId)
-  if (open) S.draft = followTask(S.draft, open)
+  if (open) followOpen(open, news)
+  else if (news && S.waitFresh) S.waitFresh = null
+  if (news) pruneDrafts()
+  if (restoring) {
+    restoring = false
+    if (restoreOpen()) return
+  }
   render()
+}
+
+/** The next render sets every kept field's value, the focused one too (see followOpen). */
+let setAll = false
+
+/** Set at start when the kept screen needs the lists to open; cleared by the first load. */
+let restoring = false
+
+/**
+ * Opens the kept list or task now that the lists are in. A list that is gone falls back to the
+ * lists, a task that is gone to its list. True when it rendered.
+ */
+function restoreOpen() {
+  const n = S.nav
+  if (n.screen === 'lists') return false
+  if (!S.data.projects.some((p) => p.id === n.list)) {
+    go({ screen: 'lists' })
+    return true
+  }
+  if (n.screen !== 'task') return false
+  const task = S.data.tasks.find((t) => t.id === n.taskId)
+  // Its draft stays: this can be the worker's older copy, and pruneDrafts drops it on a fresh read.
+  if (!task) {
+    go({ screen: 'tasks', list: n.list })
+    return true
+  }
+  startDraft(task)
+  render()
+  return true
 }
 
 /** A task the worker answered or announced: in the lists if open, out if done. */
 function applyTask(task) {
-  if (S.draft && S.draft.taskId === task.id && task.status === 0) S.draft = followTask(S.draft, task)
+  if (S.draft && S.draft.taskId === task.id && task.status === 0) followOpen(task, true)
   if (S.data) {
     const rest = S.data.tasks.filter((t) => t.id !== task.id)
     S.data = { ...S.data, tasks: task.status === 0 ? [...rest, task] : rest }
@@ -182,6 +433,7 @@ function applyTask(task) {
 }
 
 function applyRemoved(id) {
+  keepDraft(`task:${id}`, undefined)
   if (S.data) S.data = { ...S.data, tasks: S.data.tasks.filter((t) => t.id !== id) }
   render()
 }
@@ -257,6 +509,11 @@ async function disconnect() {
   S.auth = answer
   S.data = null
   S.done = null
+  // Drafts belong to the account that is gone.
+  early = null
+  earlyFields.clear()
+  keep('drafts', undefined)
+  S.newTitle = ''
   render()
 }
 
@@ -265,7 +522,7 @@ function openList(list) {
   S.done = null
   S.doneOpen = false
   S.doneFailed = false
-  S.newTitle = ''
+  S.newTitle = keptAdd(list)
   go({ screen: 'tasks', list })
 }
 
@@ -278,7 +535,10 @@ async function addTask(list) {
     const answer = await run(() => request('task.create', { title, projectId: list }))
     if (!answer) return
     // Cleared only now: a failed create keeps what was typed.
-    if (S.newTitle.trim() === title) S.newTitle = ''
+    if (S.newTitle.trim() === title) {
+      S.newTitle = ''
+      keepAdd(list, '')
+    }
     const add = document.querySelector('[data-k="add"]')
     if (add) add.value = S.newTitle
     applyTask(answer.task)
@@ -332,10 +592,27 @@ async function remove(list, task) {
 function openTask(list, task) {
   S.confirmTick = null
   S.deleteArmed = false
-  const fields = fieldsOf(task)
-  S.draft = { ...fields, taskId: task.id, base: fields }
-  S.saveState = 'saved'
+  startDraft(task)
   go({ screen: 'task', list, taskId: task.id })
+}
+
+/**
+ * Opens the draft of a task. Kept unsaved edits wait for a fresh read of TickTick (the first
+ * answer can be the worker's older copy), are checked again on it, and only then go after the
+ * usual pause (followOpen).
+ */
+function startDraft(task) {
+  const { draft, base } = draftOf(task)
+  S.draft = draft
+  S.saveState = 'saved'
+  clearTimeout(saveTimer)
+  S.waitFresh = Object.keys(base).length ? { taskId: task.id, base } : null
+  // The kept draft now holds only the edits still good.
+  keepTaskDraft()
+  if (S.waitFresh) {
+    S.saveState = 'checking'
+    void load(true, true)
+  }
 }
 
 let saveTimer
@@ -360,6 +637,8 @@ async function saveOnce() {
 /** Sends what is typed now. One save at a time, so TickTick gets the edits in order. */
 function flush() {
   clearTimeout(saveTimer)
+  // A restored draft is not sent before the fresh read: followOpen starts the pause again.
+  if (S.waitFresh && S.waitFresh.taskId === S.draft?.taskId) return Promise.resolve()
   if (flushing) {
     saveAgain = true
     return flushing
@@ -386,6 +665,7 @@ function flush() {
 function patchDraft(change, now = false) {
   if (!S.draft) return
   S.draft = { ...S.draft, ...change }
+  keepTaskDraft()
   setSaveState('pending')
   clearTimeout(saveTimer)
   if (now) void flush()
@@ -395,6 +675,7 @@ function patchDraft(change, now = false) {
 const SAVE_TEXT = {
   saved: 'Saved',
   pending: 'Editing…',
+  checking: 'Checking TickTick…',
   saving: 'Saving…',
   invalid: 'Title or date not saved: a title is needed',
   failed: 'Not saved, see the error above'
@@ -688,7 +969,10 @@ function tasksScreen(list) {
     keep: true,
     'aria-label': 'Add task',
     value: S.newTitle,
-    oninput: (e) => (S.newTitle = e.target.value),
+    oninput: (e) => {
+      S.newTitle = e.target.value
+      keepAdd(list, S.newTitle)
+    },
     onkeydown: (e) => e.key === 'Enter' && !e.isComposing && addTask(list)
   })
   return page([
@@ -721,6 +1005,15 @@ function taskScreen(list) {
     S.deleteArmed = false
     go({ screen: 'tasks', list })
   }
+  // A kept task page waits for the lists before it knows the task.
+  if (!S.data || restoring) {
+    return page([
+      h('div', { class: 'bar' }, backButton(listName(list), back), S.restoreFailed ? [h('div', { class: 'spacer' }), refreshButton()] : null),
+      errorBanner(),
+      h('div', { class: 'skeleton' }),
+      h('div', { class: 'skeleton' })
+    ])
+  }
   if (!task || !d || d.taskId !== S.nav.taskId) {
     return page([
       h('div', { class: 'bar' }, backButton(listName(list), back)),
@@ -729,12 +1022,15 @@ function taskScreen(list) {
   }
   const due = dueLabel(d.due)
   const p = PRIORITY[Number(d.priority)] ?? PRIORITY[0]
+  // A restored draft waits for TickTick's copy now: nothing can be typed over it before that.
+  const waiting = S.waitFresh?.taskId === d.taskId
 
   const dateInput = h('input', {
     type: 'date',
     key: 'due',
     keep: true,
     value: d.due,
+    disabled: waiting,
     'aria-label': 'Due date',
     onchange: (e) => {
       patchDraft({ due: e.target.value }, true)
@@ -771,6 +1067,7 @@ function taskScreen(list) {
     rows: 1,
     placeholder: 'Title',
     'aria-label': 'Title',
+    readonly: waiting,
     value: d.title,
     oninput: (e) => {
       // A title is one line: a pasted line break becomes a space.
@@ -793,6 +1090,7 @@ function taskScreen(list) {
     keep: true,
     placeholder: 'Write something',
     'aria-label': 'Description',
+    readonly: waiting,
     value: d.content,
     oninput: (e) => {
       autoGrow(e.target)
@@ -847,7 +1145,7 @@ function taskScreen(list) {
 
   return page(
     [
-      h('div', { class: 'bar' }, backButton(listName(list), back)),
+      h('div', { class: 'bar' }, backButton(listName(list), back), waiting ? [h('div', { class: 'spacer' }), refreshButton()] : null),
       h(
         'div',
         { class: 'detail-bar' },
@@ -863,7 +1161,7 @@ function taskScreen(list) {
         d.due
           ? h(
               'button',
-              { class: 'icon-btn', title: 'Clear date', 'aria-label': 'Clear date', onclick: () => (patchDraft({ due: '' }, true), render()) },
+              { class: 'icon-btn', title: 'Clear date', 'aria-label': 'Clear date', disabled: waiting, onclick: () => (patchDraft({ due: '' }, true), render()) },
               icon('x')
             )
           : null,
@@ -878,6 +1176,7 @@ function taskScreen(list) {
               class: `icon-btn flag p-${p.key}`,
               title: p.label,
               'aria-label': 'Priority',
+              disabled: waiting,
               onclick: (e) => {
                 e.stopPropagation()
                 S.menu = S.menu === 'priority' ? null : 'priority'
@@ -910,7 +1209,7 @@ function taskScreen(list) {
 const root = document.getElementById('root')
 
 function screen() {
-  if (S.auth === null) return page([h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' })])
+  if (S.auth === null || !started) return page([h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' })])
   if (!S.auth.connected) return connectScreen()
   if (S.nav.screen === 'tasks') return tasksScreen(S.nav.list)
   if (S.nav.screen === 'task') return taskScreen(S.nav.list)
@@ -928,16 +1227,18 @@ function render() {
   const same = where === lastScreen
   // Fields marked `keep` survive the redraw on the same screen: the old element takes the new
   // one's place, with the value updated only when it is not the one being typed in.
-  const kept = new Map()
-  if (same) for (const el of root.querySelectorAll('[data-keep]')) kept.set(el.dataset.k, el)
+  const reuse = new Map()
+  if (same) for (const el of root.querySelectorAll('[data-keep]')) reuse.set(el.dataset.k, el)
   const next = screen()
   for (const fresh of next.querySelectorAll('[data-keep]')) {
-    const old = kept.get(fresh.dataset.k)
+    const old = reuse.get(fresh.dataset.k)
     if (!old || old.tagName !== fresh.tagName) continue
-    if (old !== active && old.value !== fresh.value) old.value = fresh.value
+    if ((old !== active || setAll) && old.value !== fresh.value) old.value = fresh.value
     old.disabled = fresh.disabled
+    if ('readOnly' in old) old.readOnly = fresh.readOnly
     fresh.replaceWith(old)
   }
+  setAll = false
   root.replaceChildren(next)
   // Grow text areas before the scroll comes back, or a short page would clip it.
   for (const el of root.querySelectorAll('textarea')) autoGrow(el)
@@ -986,7 +1287,7 @@ orca.plugin.on('data.reloaded', ({ loadedAt }) => {
   if (!S.auth?.connected || S.data?.loadedAt === loadedAt) return
   // A tick on its way is already out of the rows: wait for it, or the row comes back a moment.
   if (busy()) reloadWanted = true
-  else void load(false, true)
+  else void load(false, true, true)
 })
 
 /**
@@ -1002,11 +1303,22 @@ function poll() {
 setInterval(poll, POLL_MS)
 document.addEventListener('visibilitychange', poll)
 
-render()
-void run(() => request('auth.status')).then((answer) => {
-  if (!answer) return
-  S.auth = answer
-  render()
-  if (answer.connected) void load()
-})
+/** False until the kept screen is in: until then every screen is the loading one. */
+let started = false
 
+render()
+// The status call and the kept screen come in together; the first real screen is the kept one.
+// Started from a function, as in the other panels: no top-level await in the module.
+async function start() {
+  const [status] = await Promise.all([run(() => request('auth.status')), loadKept()])
+  // Stored drafts in time: merged now. Else keep.js calls mergeEarly when they come in.
+  if (keptLoaded()) mergeEarly()
+  S.nav = keptNav()
+  S.newTitle = S.nav.screen === 'lists' ? '' : keptAdd(S.nav.list)
+  restoring = S.nav.screen !== 'lists'
+  started = true
+  if (status) S.auth = status
+  render()
+  if (status?.connected) void load()
+}
+void start()

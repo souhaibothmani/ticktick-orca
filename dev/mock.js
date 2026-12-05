@@ -39,13 +39,28 @@ const done = [
   t('z2', 'p3', 'Fausto rispondi su tech', { status: 2, completedTime: day(0) }),
   t('z3', 'p3', 'from zoho to vvsconductor', { status: 2, completedTime: day(-2), repeatFlag: 'RRULE:FREQ=DAILY' })
 ]
+// A change made in TickTick while the panel was closed (set by dev/check.mjs): only a fresh read
+// sees it, the first plain load answers the older copy, as the worker's cache does.
+const changed = JSON.parse(sessionStorage.getItem('mock.changed') || '{}')
+sessionStorage.removeItem('mock.changed')
+// Set by dev/check.mjs for one page load: a fresh read that answers late (ms) or fails (count),
+// and a plugin storage that answers late (ms).
+const knob = (k) => { const v = Number(sessionStorage.getItem(k) || 0); sessionStorage.removeItem(k); return v }
+const slowFresh = knob('mock.slowFresh')
+let failFresh = knob('mock.failFresh')
+const slowStorage = knob('mock.slowStorage')
 const handlers = {}
 const answers = {
   'auth.status': () => ({ connected: location.hash !== '#connect' && location.hash !== '#connect-app', storedIn: 'keychain', app: location.hash === '#connect-app' ? { clientId: 'abcdefghijklmnop' } : null }),
   'auth.start': (i) => { window.__started = i; return { flowId: 'f1', url: 'https://ticktick.com/oauth/authorize?x=1', listening: true } },
   'auth.finish': (i) => { window.__finished = i; return { connected: true, storedIn: 'keychain', app: { clientId: 'abcdefghijklmnop' } } },
   'auth.forgetApp': () => ({ connected: false, storedIn: null, app: null }),
-  'data.load': () => data,
+  'data.load': async ({ fresh }) => {
+    if (fresh && failFresh > 0) { failFresh -= 1; throw new Error('TickTick did not answer.') }
+    if (fresh && slowFresh) await new Promise((r) => setTimeout(r, slowFresh))
+    if (fresh) for (const [id, x] of Object.entries(changed)) { Object.assign(data.tasks.find((y) => y.id === id), x); delete changed[id] }
+    return data
+  },
   'tasks.completed': () => ({ tasks: done }),
   'task.update': (p) => { const x = data.tasks.find((y) => y.id === p.id); Object.assign(x, p); window.__sent = (window.__sent||[]).concat([p]); return { task: x } },
   'task.create': (p) => ({ task: t('new' + Math.random(), p.projectId, p.title) }),
@@ -57,5 +72,11 @@ window.orca = {
     request: async (name, input) => { await new Promise((r) => setTimeout(r, 30)); return answers[name](input) },
     on: (e, fn) => { (handlers[e] ||= []).push(fn); return { dispose() {} } }
   },
-  shell: { openExternal: async (url) => { window.__opened = url; return { opened: true } } }
+  shell: { openExternal: async (url) => { window.__opened = url; return { opened: true } } },
+  // The plugin's storage, in the tab's sessionStorage so it lasts across a reload (as Orca's does).
+  storage: {
+    get: async (k) => { if (slowStorage) await new Promise((r) => setTimeout(r, slowStorage)); const v = sessionStorage.getItem('mock.storage.' + k); return v === null ? undefined : JSON.parse(v) },
+    set: async (k, v) => { sessionStorage.setItem('mock.storage.' + k, JSON.stringify(v)) },
+    delete: async (k) => { sessionStorage.removeItem('mock.storage.' + k) }
+  }
 }

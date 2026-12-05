@@ -183,3 +183,18 @@ export function patchOf(d, task, zone) {
   }
   return { patch: Object.keys(patch).length > 2 ? patch : null, held }
 }
+
+/**
+ * An edit kept from an earlier panel, against TickTick's copy now: 'keep' when TickTick still has
+ * the value the edit was made on (`base`), 'saved' when TickTick has the edit already, 'changed'
+ * when TickTick moved on to a third value (the edit must not be sent over it). The title ignores
+ * end spaces, as in `touched`.
+ * @param {string} f
+ * @param {string} value
+ * @param {string} base
+ * @param {string} now
+ */
+export function keptState(f, value, base, now) {
+  if (f === 'title' ? value.trim() === now : value === now) return 'saved'
+  return base === now ? 'keep' : 'changed'
+}
